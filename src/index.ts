@@ -82,6 +82,8 @@ import { HeadBucketCommand, ListBucketsCommand } from '@aws-sdk/client-s3';
 import { requestDebugMiddleware, requestDebugRoutes } from './middleware/requestDebug';
 import { kafkaRequestLogger } from './middleware/kafkaRequestLogger';
 import { disconnectKafka } from './lib/kafka';
+import { adminAlertsRouter } from './modules/admin-alerts/routes';
+import { startAdminAlertMonitor, stopAdminAlertMonitor } from './modules/admin-alerts/worker';
 
 // dotenv.config({ path: path.resolve(process.cwd(), envFile) });
 
@@ -228,6 +230,7 @@ app.use('/api/marketplace', marketplaceRouter);
 app.use('/api/client-orders', clientOrdersRouter);
 app.use('/api/counterparties', counterpartiesRouter);
 app.use('/api/catalog', catalogRouter);
+app.use('/api/admin/alerts', adminAlertsRouter);
 app.use('/admin/crash-events', crashEventsRouter);
 
 app.use(
@@ -522,6 +525,7 @@ if (ENV !== 'test') {
     startTrackingMaintenance();
     startOnecSyncMaintenance();
     startCrashRetention();
+    startAdminAlertMonitor();
     startClientOrdersExportWorker();
     startClientOrderSubmissionWorker();
     startClientOrderInvoiceWorker();
@@ -579,6 +583,7 @@ process.on('SIGINT', async () => {
   stopTrackingMaintenance();
   stopOnecSyncMaintenance();
   stopCrashRetention();
+  stopAdminAlertMonitor();
   stopClientOrdersExportWorker();
   stopClientOrderSubmissionWorker();
   stopClientOrderInvoiceWorker();
@@ -595,6 +600,7 @@ process.on('SIGTERM', async () => {
   stopTrackingMaintenance();
   stopOnecSyncMaintenance();
   stopCrashRetention();
+  stopAdminAlertMonitor();
   stopClientOrdersExportWorker();
   stopClientOrderSubmissionWorker();
   stopClientOrderInvoiceWorker();

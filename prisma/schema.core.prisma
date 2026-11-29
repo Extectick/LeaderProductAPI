@@ -286,6 +286,8 @@ enum AuthProvider {
 }
 
 model User {
+  adminAlertPreferences AdminAlertPreference[]
+  adminAlertDeliveries AdminAlertDelivery[]
   onecConnections OnecConnection[]
   helpOwnedTickets HelpTicket[]
   helpAssistantJobs HelpAssistantJob[]
