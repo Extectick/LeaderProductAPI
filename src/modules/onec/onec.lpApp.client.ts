@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { observeOnecResponse } from '../admin-alerts/onecObservations';
 import { canonicalOrderWriteBody } from './onec.orderWriteBody';
 const backgroundRequests = new AsyncLocalStorage<boolean>();
 /** Slow reference validation is allowed in a worker, never on the phone intake path. */
@@ -193,6 +194,7 @@ async function callOnecLpApp(path: string, options: { method?: string; query?: O
     });
 
     const payload = await readResponsePayload(response);
+    observeOnecResponse(path, response, startedAt);
     if (!response.ok) {
       throw new OnecLpAppHttpError(
         response.status,
@@ -245,6 +247,7 @@ async function callOnecLpAppBinary(path: string, query?: OnecLpAppQuery, timeout
       signal: controller.signal,
     });
 
+    observeOnecResponse(path, response, startedAt);
     if (!response.ok) {
       const payload = await readResponsePayload(response);
       throw new OnecLpAppHttpError(

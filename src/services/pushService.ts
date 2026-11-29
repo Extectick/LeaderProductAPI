@@ -14,6 +14,8 @@ type PushPayload = {
   dataOnly?: boolean;
   priority?: 'default' | 'normal' | 'high';
   ttl?: number;
+  collapseId?: string;
+  tag?: string;
 };
 
 export async function sendPushToUser(userId: number, payload: PushPayload, options?: {includeTokens?:string[]}) {
@@ -34,6 +36,8 @@ export async function sendPushToUser(userId: number, payload: PushPayload, optio
     ...(!payload.dataOnly && payload.title ? { title: payload.title } : {}),
     ...(!payload.dataOnly && payload.body ? { body: payload.body } : {}),
     data: payload.data,
+    ...(payload.collapseId ? {collapseId: payload.collapseId} : {}),
+    ...(payload.tag ? {tag: payload.tag} : {}),
     ...(!payload.dataOnly ? { sound: payload.sound ?? 'default' } : {}),
     ...(!payload.dataOnly && payload.channelId ? { channelId: payload.channelId } : {}),
     ...(payload.priority ? { priority: payload.priority } : {}),
