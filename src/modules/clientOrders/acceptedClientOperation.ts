@@ -43,14 +43,23 @@ export function proveAcceptedClientOperation(order: Order, mutation: Event, subm
 type Submission = { userId: number; clientOrderId: string; clientRevision: number;
   orderGuid: string | null; state: string; payloadHash: string; payload: unknown } | null;
 
+export function isRealizedSynchronizedOrder(order: Pick<Order, 'syncState' | 'status' | 'isPostedIn1c'
+  | 'number1c' | 'lastExportError' | 'last1cError' | 'cancelRequestedAt'> & { hasRealization?: boolean }) {
+  return order.hasRealization === true && order.syncState === 'SYNCED' && order.isPostedIn1c
+    && Boolean(order.number1c) && ['CONFIRMED', 'PARTIAL', 'CANCELLED'].includes(order.status)
+    && !order.lastExportError && !order.last1cError && !order.cancelRequestedAt;
+}
+
 /** A previously rejected draft may be accepted without an amendment audit.
  * Its immutable receipt must prove the exact posted input; never reconstruct
  * that input from current 1C fields or rewrite a historical rejection. */
 export function proveAcceptedSubmissionOperation(
-  order: Order & { guid: string | null; createdByUserId: number | null }, receipt: Submission, userId: number,
+  order: Order & { guid: string | null; createdByUserId: number | null; hasRealization?: boolean },
+  receipt: Submission, userId: number,
 ) {
   if (order.createdByUserId !== userId || !order.guid || order.source !== 'MANAGER_APP'
-    || order.syncState !== 'SYNCED' || order.status !== 'CONFIRMED' || !order.isPostedIn1c
+    || order.syncState !== 'SYNCED' || !order.isPostedIn1c
+    || (order.status !== 'CONFIRMED' && !isRealizedSynchronizedOrder(order))
     || !order.number1c || order.lastExportError || order.last1cError || order.cancelRequestedAt
     || !order.clientRevision || !order.clientPayloadHash || !receipt || receipt.state !== 'QUEUED'
     || receipt.userId !== userId || receipt.orderGuid !== order.guid

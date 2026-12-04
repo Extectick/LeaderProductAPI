@@ -104,7 +104,8 @@ const asyncSubmissionsEnabled = (userId: number) => process.env.CLIENT_ORDERS_AS
 router.post('/states', authorizePermissions(['view_client_orders']), async (req: AuthRequest, res) => {
   const parsed = clientOrderStatesSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(errorResponse('Укажите не более 50 заказов', ErrorCodes.VALIDATION_ERROR));
-  try { return res.json(successResponse(await getClientOrderStates(req.user!.userId, parsed.data.identifiers, parsed.data.proofClientOrderIds))); }
+  try { return res.json(successResponse(await getClientOrderStates(req.user!.userId, parsed.data.identifiers,
+    parsed.data.proofClientOrderIds, parsed.data.reconciliationClientOrderIds))); }
   catch (error) { return handleError(res, error, 'Не удалось проверить состояние заказов'); }
 });
 
