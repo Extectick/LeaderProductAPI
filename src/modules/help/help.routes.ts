@@ -14,7 +14,7 @@ import { helpImageMetadata } from './help.image';
 import * as service from './help.service';
 import {controlHelpAssistant,helpAssistantConfiguration} from './help.assistant';
 import {helpDeliveryDiagnostics} from './help.delivery';
-import { publishHelpUpdates } from './help.socket';
+import { publishHelpQueueRead, publishHelpUpdates } from './help.socket';
 import { helpDateQuery, helpHistoryQuery, helpSearchQuery, helpSyncQuery } from './help.history';
 
 const router=express.Router();
@@ -71,9 +71,13 @@ for(const action of ['close','reopen'] as const) router.post(`/tickets/:id/${act
 for(const action of ['request-it','claim'] as const) router.post(`/tickets/:id/${action}`,route(async(req,res,actor)=>{const id=ticketId(req);await service.helpItAction(id,actor,action==='claim');await detail(res,id,actor);}));
 router.post('/tickets/:id/read',route(async(req,res,actor)=>{
   const id=ticketId(req);
-  const body=z.object({sequence:z.number().int().nonnegative().optional()}).strict().parse(req.body||{});
-  if(await service.readHelpTicket(id,actor,body.sequence)) void publishHelpUpdates(id).catch(error=>console.warn('[help] live delivery deferred',{code:error?.code}));
-  res.json({ok:true});
+  const body=z.object({sequence:z.number().int().nonnegative().optional(),mode:z.literal('preview').optional()}).strict().parse(req.body||{});
+  const {changed,...state}=await service.readHelpTicket(id,actor,body.sequence,body.mode);
+  if(changed){
+    const delivery=changed==='preview' ? publishHelpQueueRead(actor.userId,id,state.lastReadSequence) : publishHelpUpdates(id);
+    void delivery.catch(error=>console.warn('[help] live delivery deferred',{code:error?.code}));
+  }
+  res.json({ok:true,...state});
 }));
 router.post('/read-all',route(async(_req,res,actor)=>{
   const changed=await service.readAllHelp(actor);

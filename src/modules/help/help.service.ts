@@ -5,6 +5,7 @@ import prisma from '../../prisma/client';
 import { explainServiceAccessForUser } from '../../services/serviceAccess';
 import { canEditHelpMessage, canReopenHelpTicket, helpTitle, HELP_MAX_ATTACHMENTS, HELP_REACTIONS, HELP_REOPEN_MS } from './help.policy';
 import { helpDateQuery, helpHistoryQuery, helpSearchQuery, helpSyncQuery, type HelpDateQuery, type HelpHistoryQuery, type HelpSearchQuery, type HelpSyncQuery } from './help.history';
+import { effectiveHelpReadSequence, helpQueueReadPositions, saveHelpQueueReadSequence } from './help.queue-read';
 
 export class HelpError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message); }
@@ -70,23 +71,24 @@ async function mapMessages(rows: any[], actor: HelpActor, db: Tx | typeof prisma
   });
 }
 type MessageDto = Awaited<ReturnType<typeof mapMessages>>[number];
-function assembleTicketDto(ticket: any, actor: HelpActor, users: Awaited<ReturnType<typeof userMap>>, lastMessage: MessageDto | null, unreadCount: number, source: {id:number;title:string} | null) {
-  const member = ticket.members.find((m: any) => m.userId === actor.userId);
-  return { id:ticket.id, number:ticket.id, title:ticket.title, status:ticket.status, ownerId:ticket.ownerId, createdAt:ticket.createdAt, updatedAt:ticket.updatedAt, closedAt:ticket.closedAt, sourceTicketId:source?.id || null, sourceTicket:source ? {...source,number:source.id}:null, itRequested:ticket.itRequested, members:ticket.members.map((m: any) => ({userId:m.userId,role:m.role,user:users.get(m.userId),lastReadSequence:m.lastReadSequence})), unreadCount, lastReadSequence:member?.lastReadSequence || 0, lastSequence:ticket.messageSequence, lastMessage, canReopen:canReopenHelpTicket(ticket.status,ticket.closedAt), aiEnabled:helpAssistantConfiguration().enabled&&!ticket.itRequested&&!ticket.members.some((m:any)=>m.role==='IT') };
+function assembleTicketDto(ticket: any, actor: HelpActor, users: Awaited<ReturnType<typeof userMap>>, lastMessage: MessageDto | null, unreadCount: number, source: {id:number;title:string} | null, lastReadSequence: number) {
+  return { id:ticket.id, number:ticket.id, title:ticket.title, status:ticket.status, ownerId:ticket.ownerId, createdAt:ticket.createdAt, updatedAt:ticket.updatedAt, closedAt:ticket.closedAt, sourceTicketId:source?.id || null, sourceTicket:source ? {...source,number:source.id}:null, itRequested:ticket.itRequested, members:ticket.members.map((m: any) => ({userId:m.userId,role:m.role,user:users.get(m.userId),lastReadSequence:m.lastReadSequence})), unreadCount, lastReadSequence, canMarkRead:actor.canManage||ticket.ownerId===actor.userId, lastSequence:ticket.messageSequence, lastMessage, canReopen:canReopenHelpTicket(ticket.status,ticket.closedAt), aiEnabled:helpAssistantConfiguration().enabled&&!ticket.itRequested&&!ticket.members.some((m:any)=>m.role==='IT') };
 }
-async function ticketDto(ticket: any, actor: HelpActor, db: Tx | typeof prisma = prisma, knownLastMessage?: MessageDto | null) {
+function unreadHelpWhere(ticketId:number,userId:number,lastReadSequence:number):Prisma.HelpMessageWhereInput {
+  return {ticketId,OR:[{authorId:{not:userId}},{authorId:null}],kind:{not:'ASSISTANT_PROGRESS'},sequence:{gt:lastReadSequence}};
+}
+async function ticketDto(ticket: any, actor: HelpActor, db: Tx | typeof prisma, knownLastMessage: MessageDto | null | undefined, lastReadSequence: number) {
   const users = await userMap(ticket.members.map((m: any) => m.userId), db);
   const lastMessage = knownLastMessage === undefined ? await db.helpMessage.findFirst({ where: { ticketId: ticket.id }, orderBy: { sequence: 'desc' }, include: messageInclude }) : null;
-  const member = ticket.members.find((m: any) => m.userId === actor.userId);
-  const unreadCount = await db.helpMessage.count({ where: { ticketId: ticket.id, OR:[{authorId:{not:actor.userId}},{authorId:null}], kind:{not:'ASSISTANT_PROGRESS'}, sequence: { gt: member?.lastReadSequence || 0 } } });
+  const unreadCount = await db.helpMessage.count({where:unreadHelpWhere(ticket.id,actor.userId,lastReadSequence)});
   const source = ticket.sourceTicketId ? await db.helpTicket.findFirst({ where: { id: ticket.sourceTicketId, ...visibleHelpWhere(actor, actor.canManage) }, select: { id:true,title:true } }) : null;
-  return assembleTicketDto(ticket,actor,users,knownLastMessage !== undefined ? knownLastMessage : lastMessage ? (await mapMessages([lastMessage],actor,db))[0] : null,unreadCount,source);
+  return assembleTicketDto(ticket,actor,users,knownLastMessage !== undefined ? knownLastMessage : lastMessage ? (await mapMessages([lastMessage],actor,db))[0] : null,unreadCount,source,lastReadSequence);
 }
 export async function helpDetail(id: number, actor: HelpActor) {
   return prisma.$transaction(async db => {
     const ticket = await requireHelpTicket(db,id,actor);
     const page = await historyPage(db,ticket,actor,{limit:100});
-    return { ticket:await ticketDto(ticket,actor,db,page.messages[page.messages.length-1] ?? null), ...page };
+    return { ticket:await ticketDto(ticket,actor,db,page.messages[page.messages.length-1] ?? null,page.lastReadSequence), ...page };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }
 async function ticketSummaries(db:Tx,page:Awaited<ReturnType<typeof requireHelpTicket>>[],actor:HelpActor) {
@@ -97,10 +99,12 @@ async function ticketSummaries(db:Tx,page:Awaited<ReturnType<typeof requireHelpT
       SELECT latest.id FROM (VALUES ${Prisma.join(page.map(ticket=>Prisma.sql`(${ticket.id}::int)`))}) AS selected("ticketId")
       CROSS JOIN LATERAL (SELECT id FROM "HelpMessage" WHERE "ticketId"=selected."ticketId" ORDER BY sequence DESC LIMIT 1) AS latest`);
     const latest=latestIds.length ? await db.helpMessage.findMany({where:{id:{in:latestIds.map(row=>row.id)}},include:messageInclude}) : [];
+    const queuePositions=await helpQueueReadPositions(db,actor,page);
+    const lastReadByTicket=new Map(page.map(ticket=>[ticket.id,effectiveHelpReadSequence(ticket,actor.userId,queuePositions)]));
     const unread=await db.helpMessage.groupBy({by:['ticketId'],where:{AND:[
       {OR:[{authorId:{not:actor.userId}},{authorId:null}]},
       {kind:{not:'ASSISTANT_PROGRESS'}},
-      {OR:page.map(ticket=>({ticketId:ticket.id,sequence:{gt:ticket.members.find(member=>member.userId===actor.userId)?.lastReadSequence??0}}))},
+      {OR:page.map(ticket=>({ticketId:ticket.id,sequence:{gt:lastReadByTicket.get(ticket.id)!}}))},
     ]},_count:{_all:true}});
     const users=await userMap([...page.flatMap(ticket=>ticket.members.map(member=>member.userId)),...latest.flatMap(message=>[message.authorId,...(message.replyTo?[message.replyTo.authorId]:[])])],db);
     const mapped=await mapMessages(latest,actor,db,users);
@@ -109,7 +113,7 @@ async function ticketSummaries(db:Tx,page:Awaited<ReturnType<typeof requireHelpT
     const sourceIds=[...new Set(page.flatMap(ticket=>ticket.sourceTicketId?[ticket.sourceTicketId]:[]))];
     const sources=sourceIds.length?await db.helpTicket.findMany({where:{id:{in:sourceIds},...visibleHelpWhere(actor,actor.canManage)},select:{id:true,title:true}}):[];
     const sourcesById=new Map(sources.map(source=>[source.id,source]));
-    return page.map(ticket=>assembleTicketDto(ticket,actor,users,lastByTicket.get(ticket.id)??null,unreadByTicket.get(ticket.id)??0,sourcesById.get(ticket.sourceTicketId??0)??null));
+    return page.map(ticket=>assembleTicketDto(ticket,actor,users,lastByTicket.get(ticket.id)??null,unreadByTicket.get(ticket.id)??0,sourcesById.get(ticket.sourceTicketId??0)??null,lastReadByTicket.get(ticket.id)!));
 }
 export async function helpTicketSummaries(actor:HelpActor,requestedIds:number[]) {
   if(requestedIds.length>200||requestedIds.some(id=>!Number.isSafeInteger(id)||id<=0||id>2147483647))throw new HelpError(400,'VALIDATION_ERROR','Укажите не более 200 корректных номеров обращений');
@@ -139,8 +143,8 @@ export async function listHelpTickets(actor: HelpActor, status: string, queue: b
   }, {isolationLevel:Prisma.TransactionIsolationLevel.RepeatableRead});
 }
 async function historyMetadata(db: Tx, ticket: Awaited<ReturnType<typeof requireHelpTicket>>, actor: HelpActor) {
-  const lastReadSequence = ticket.members.find(member => member.userId === actor.userId)?.lastReadSequence || 0;
-  const firstUnread = await db.helpMessage.findFirst({ where: { ticketId: ticket.id, OR:[{authorId:{not:actor.userId}},{authorId:null}], kind:{not:'ASSISTANT_PROGRESS'}, sequence: { gt: lastReadSequence } }, orderBy: { sequence: 'asc' }, select: { sequence: true } });
+  const lastReadSequence=effectiveHelpReadSequence(ticket,actor.userId,await helpQueueReadPositions(db,actor,[ticket]));
+  const firstUnread = await db.helpMessage.findFirst({where:unreadHelpWhere(ticket.id,actor.userId,lastReadSequence),orderBy:{sequence:'asc'},select:{sequence:true}});
   const lastEvent = await db.helpEvent.findFirst({ where: { ticketId: ticket.id }, orderBy: { id: 'desc' }, select: { id: true } });
   return { lastReadSequence, firstUnreadSequence: firstUnread?.sequence ?? null, lastSequence: ticket.messageSequence, eventCursor: lastEvent?.id ?? 0, snapshotCursor: lastEvent?.id ?? 0 };
 }
@@ -226,7 +230,7 @@ export async function syncHelpTicket(id: number, actor: HelpActor, input: Partia
     // edits to older messages/deleted tails still need the normal tail lookup.
     const knownLastMessage=messages.find(message=>message.sequence===ticket.messageSequence);
     return {
-      ticket: await ticketDto(ticket,actor,db,knownLastMessage), events, messages,
+      ticket: await ticketDto(ticket,actor,db,knownLastMessage,metadata.lastReadSequence), events, messages,
       deletedMessageIds: messageIds.filter(messageId => !retainedIds.has(messageId)),
       ...metadata, nextCursor, eventCursor: nextCursor, hasMore: rows.length > query.limit,
     };
@@ -369,24 +373,45 @@ export async function helpItAction(id:number,actor:HelpActor,claim:boolean) {
     await publishHelpEvent(db,id,actor.userId,claim?'IT_JOINED':'IT_REQUESTED');
   });
 }
-export async function readHelpTicket(id:number,actor:HelpActor,sequence?:number) {
+async function advanceHelpRead(db:Tx,id:number,actor:HelpActor,sequence?:number,mode?:'preview') {
+  const ticket=await requireHelpTicket(db,id,actor,mode==='preview');
+  const member=ticket.members.find(m=>m.userId===actor.userId);
+  const preview=mode==='preview'||!member;
+  if(preview&&(!actor.canManage||ticket.ownerId===actor.userId||sequence===undefined)) {
+    throw new HelpError(403,'HELP_FORBIDDEN','Просмотр очереди требует права IT и позиции сообщения');
+  }
+  const queuePositions=await helpQueueReadPositions(db,actor,[ticket]);
+  const current=effectiveHelpReadSequence(ticket,actor.userId,queuePositions);
+  const lastSequence=ticket.messageSequence;
+  const requested=Math.min(sequence??lastSequence,lastSequence);
+  if(requested<=current) return {changed:null,lastReadSequence:current,lastSequence};
+  // Progress becomes an answer at the same sequence; it cannot advance a read receipt.
+  const lastReadable=await db.helpMessage.findFirst({where:{ticketId:id,sequence:{lte:requested},kind:{not:'ASSISTANT_PROGRESS'}},orderBy:{sequence:'desc'},select:{sequence:true}});
+  const lastReadSequence=Math.max(current,lastReadable?.sequence??0);
+  if(lastReadSequence===current) return {changed:null,lastReadSequence,lastSequence};
+  if(preview){
+    await saveHelpQueueReadSequence(db,id,actor.userId,lastReadSequence);
+    return {changed:'preview' as const,lastReadSequence,lastSequence};
+  }
+  await db.helpMember.update({where:{ticketId_userId:{ticketId:id,userId:actor.userId}},data:{lastReadSequence}});
+  await publishHelpEvent(db,id,actor.userId,'READ_UPDATED');
+  return {changed:'participant' as const,lastReadSequence,lastSequence};
+}
+export async function readHelpTicket(id:number,actor:HelpActor,sequence?:number,mode?:'preview') {
   return helpTransaction(id,async db=>{
-    const t=await requireHelpTicket(db,id,actor,false);
-    const member=t.members.find(m=>m.userId===actor.userId)!;
-    const requested=Math.min(sequence??t.messageSequence,t.messageSequence);
-    // Progress later becomes an answer at the same sequence: seeing progress must not read the future answer.
-    const lastReadable=await db.helpMessage.findFirst({where:{ticketId:id,sequence:{lte:requested},kind:{not:'ASSISTANT_PROGRESS'}},orderBy:{sequence:'desc'},select:{sequence:true}});
-    const value=Math.max(member.lastReadSequence,lastReadable?.sequence??0);
-    if(value===member.lastReadSequence) return false;
-    await db.helpMember.update({where:{ticketId_userId:{ticketId:id,userId:actor.userId}},data:{lastReadSequence:value}});
-    await publishHelpEvent(db,id,actor.userId,'READ_UPDATED');
-    return true;
+    const state=await advanceHelpRead(db,id,actor,sequence,mode);
+    const unreadCount=await db.helpMessage.count({where:unreadHelpWhere(id,actor.userId,state.lastReadSequence)});
+    const lastEvent=await db.helpEvent.findFirst({where:{ticketId:id},orderBy:{id:'desc'},select:{id:true}});
+    return {...state,unreadCount,snapshotCursor:lastEvent?.id??0};
   });
 }
 export async function readAllHelp(actor:HelpActor) {
   const members=await prisma.helpMember.findMany({where:{userId:actor.userId,...(actor.canManage?{}:{role:'OWNER'})},include:{ticket:true}});
   const changed: number[] = [];
-  for(const m of members) if (await readHelpTicket(m.ticketId,actor,m.ticket.messageSequence)) changed.push(m.ticketId);
+  for(const m of members) {
+    const state=await helpTransaction(m.ticketId,db=>advanceHelpRead(db,m.ticketId,actor,m.ticket.messageSequence));
+    if(state.changed==='participant') changed.push(m.ticketId);
+  }
   return changed;
 }
 export async function replayHelp(actor:HelpActor,after:number) {

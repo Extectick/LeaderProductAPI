@@ -66,6 +66,13 @@ export async function publishHelpUpdates(ticketId:number) {
   const event=await prisma.helpEvent.findFirst({where:{ticketId},orderBy:{id:'desc'}});
   if(event) await deliverEvent(event);
 }
+export async function publishHelpQueueRead(userId:number,ticketId:number,lastReadSequence:number) {
+  if(!helpIo)return;
+  const sockets=await recipientSockets(helpIo,[userId]);
+  await authorizedRecipients(sockets.filter(socket=>Number(socket.data.user?.userId)===userId),ticketId,socket=>{
+    socket.emit('help:read-state',{ticketId,lastReadSequence});
+  });
+}
 export function registerHelpSocket(io:Server,socket:Socket) {
   helpIo=io;
   const userId=Number(socket.data.user?.userId);
