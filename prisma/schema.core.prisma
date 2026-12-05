@@ -294,6 +294,7 @@ model User {
   helpSessions HelpSession[]
   helpNotificationAcks HelpNotificationAck[]
   helpMemberships HelpMember[]
+  helpQueueReads HelpQueueRead[]
   helpMessages HelpMessage[]
   helpAttachments HelpAttachment[]
   helpReactions HelpReaction[]

@@ -22,6 +22,7 @@ model HelpTicket {
   closedAt DateTime?
   messageSequence Int @default(0)
   members HelpMember[]
+  queueReads HelpQueueRead[]
   messages HelpMessage[]
   events HelpEvent[]
   assistantJobs HelpAssistantJob[]
@@ -40,6 +41,16 @@ model HelpMember {
   ticket HelpTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
   @@id([ticketId, userId])
   @@index([userId])
+}
+
+model HelpQueueRead {
+  userId Int
+  ticketId Int
+  lastReadSequence Int @default(0)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ticket HelpTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  @@id([userId, ticketId])
+  @@index([ticketId])
 }
 
 model HelpMessage {
