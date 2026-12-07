@@ -15,6 +15,16 @@ it.each(['ONEC_ORDER_PUSH_OK', 'ONEC_ORDER_CANCEL_DENIED', 'ONEC_ORDER_CANCEL_PU
   expect(latestExportValidationFromEvents([failure, { eventType, payload: {} }])?.message).toBe('Old error');
 });
 
+test('preserves the approved and additional quantities in an amendment stock error', () => {
+  const itemError = { code: 'INSUFFICIENT_STOCK', lineGuid: 'line', productGuid: 'product',
+    message: 'Нужно добавить 1', requiredBase: 1, requiredExtra: 1, acceptedInOrder: 2, available: 0 };
+  const error = latestExportValidationFromEvents([
+    { eventType: 'ONEC_ORDER_PUSH_ERROR', payload: { itemErrors: [itemError] } },
+  ]);
+  expect(error?.itemErrors).toEqual([expect.objectContaining(itemError)]);
+});
+
+
 describe('clientOrders copy preparation', () => {
   const copiedAt = new Date('2026-08-03T06:00:00.000Z');
   const sourceLine = {

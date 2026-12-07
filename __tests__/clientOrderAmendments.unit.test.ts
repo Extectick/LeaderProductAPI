@@ -1,4 +1,4 @@
-import { acceptedOrderQuantities, amendmentAvailableQuantity, previewOrderAmendment } from '../src/modules/clientOrders/clientOrderAmendments';
+import { acceptedOrderQuantities, additionalOrderStockRequired, previewOrderAmendment } from '../src/modules/clientOrders/clientOrderAmendments';
 import { assertOrderIntegrity, orderContentToken } from '../src/modules/orders/orderIntegrity';
 
 const order = (): any => ({ id: 'order-id', guid: 'order-guid', source: 'MANAGER_APP', status: 'CONFIRMED', syncState: 'SYNCED',
@@ -13,9 +13,9 @@ beforeAll(() => { process.env.ACCESS_TOKEN_SECRET = 'test-only-amendment-secret'
 
 test('existing 2 -> 1 remains possible at zero free stock, but never double counts the allocation', () => {
   expect(acceptedOrderQuantities(order(), body()).get('product')).toBe(2);
-  expect(amendmentAvailableQuantity(0, 2)).toBe(2);
-  expect(amendmentAvailableQuantity(2, 2)).toBe(2); // NOT four units
-  expect(amendmentAvailableQuantity(5, 2)).toBe(5);
+  expect(additionalOrderStockRequired(1, 2)).toBe(0);
+  expect(additionalOrderStockRequired(2, 2)).toBe(0);
+  expect(additionalOrderStockRequired(5, 2)).toBe(3);
 });
 test.each([{ status: 'DRAFT' }, { status: 'CANCELLED' }, { syncState: 'QUEUED' }, { source: 'ONEC' },
   { number1c: null }, { isPostedIn1c: false }, { hasRealization: true }, { cancelRequestedAt: new Date() },
@@ -27,7 +27,7 @@ test.each(['organizationGuid', 'warehouseGuid', 'counterpartyGuid'])('does not t
 });
 test('aggregates base quantities and excludes cancelled lines', () => {
   const current = order();
-  current.items.push({ ...current.items[0], lineGuid: 'second', quantity: 1, quantityBase: 5 });
+  current.items.push({ ...current.items[0], lineGuid: 'second', quantity: 1, quantityBase: null, package: { multiplier: 5 } });
   current.items.push({ ...current.items[0], lineGuid: 'cancelled', quantityBase: 100, isCancelled: true });
   expect(acceptedOrderQuantities(current, body()).get('product')).toBe(7);
 });

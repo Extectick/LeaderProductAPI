@@ -254,6 +254,7 @@ export type LiveClientOrderDefaults = {
 
 export type LiveClientOrder = {
   guid: string;
+  onecVersion?: string | null;
   isDeleted?: boolean;
   appGuid: string | null;
   documentGuid: string;
@@ -1330,6 +1331,7 @@ function mapClientOrder(record: AnyRecord, preferDocumentGuid = false): LiveClie
     isDeleted: bool(record, ['isDeleted', 'deletionMark', 'DeletionMark', 'ПометкаУдаления'], false),
     appGuid,
     documentGuid: documentGuid ?? orderGuid!,
+    onecVersion: text(record, ['onecVersion'], null),
     number1c: text(record, ['number1c', 'documentNumber', 'number', 'Номер'], null),
     date1c: text(record, ['date1c', 'documentDate', 'date', 'Дата'], null),
     source: 'ONEC_LIVE',

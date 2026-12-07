@@ -3,28 +3,58 @@ import { resolveDraftDeliveryMethod } from './clientOrders.delivery';
 
 const same = (left: unknown, right: unknown) => String(left ?? '').toLowerCase() === String(right ?? '').toLowerCase();
 
-/** A decrease of an already accepted allocation does not require a new allocation.
- * Never ADD this allowance to free stock: upstream may already include own reserves. */
-export function acceptedOrderQuantities(order: any, body: any): Map<string, number> {
+type StockLine = {
+  isCancelled?: boolean | null;
+  product?: { guid?: string | null } | null;
+  quantity?: unknown;
+  quantityBase?: unknown;
+  package?: { guid?: string | null; multiplier?: number | null } | null;
+};
+
+export function quantitiesInBaseUnits(items: readonly StockLine[]) {
   const quantities = new Map<string, number>();
-  if (!order || order.source !== 'MANAGER_APP' || order.syncState !== 'SYNCED'
-    || order.status !== 'CONFIRMED' || !order.number1c || order.isPostedIn1c !== true
-    || order.hasRealization || order.cancelRequestedAt || order.lastExportError || order.last1cError
-    || !same(order.organization?.guid, body.organizationGuid) || !same(order.warehouse?.guid, body.warehouseGuid)
-    || !same(order.counterparty?.guid, body.counterpartyGuid)) return quantities;
-  for (const line of order.items ?? []) {
+  for (const line of items) {
     if (line.isCancelled || !line.product?.guid) continue;
-    const quantity = Number(line.quantityBase ?? line.quantity);
+    const quantity = line.quantityBase != null
+      ? Number(line.quantityBase)
+      : Number(line.quantity) * (line.package?.multiplier ?? 1);
     if (!Number.isFinite(quantity) || quantity <= 0) continue;
-    const key = String(line.product.guid).toLowerCase();
+    const key = line.product.guid.toLowerCase();
     quantities.set(key, (quantities.get(key) ?? 0) + quantity);
   }
   return quantities;
 }
 
-export function amendmentAvailableQuantity(available: number, accepted: number) {
-  return Math.max(Number.isFinite(available) ? Math.max(0, available) : 0,
-    Number.isFinite(accepted) ? Math.max(0, accepted) : 0);
+type StockScope = {
+  organization?: { guid?: string | null } | null;
+  warehouse?: { guid?: string | null } | null;
+  counterparty?: { guid?: string | null } | null;
+};
+
+export function sameOrderStockScope(previous: StockScope, proposed: StockScope) {
+  return (['organization', 'warehouse', 'counterparty'] as const).every(key => {
+    const guid = previous[key]?.guid;
+    return Boolean(guid && same(guid, proposed[key]?.guid));
+  });
+}
+
+/** Only an accepted allocation in the same context can reduce new demand. */
+export function acceptedOrderQuantities(order: any, body: any): Map<string, number> {
+  if (!order || order.source !== 'MANAGER_APP' || order.syncState !== 'SYNCED'
+    || order.status !== 'CONFIRMED' || !order.number1c || order.isPostedIn1c !== true
+    || order.hasRealization || order.cancelRequestedAt || order.lastExportError || order.last1cError
+    || !sameOrderStockScope(order, {
+      organization: { guid: body.organizationGuid },
+      warehouse: { guid: body.warehouseGuid },
+      counterparty: { guid: body.counterpartyGuid },
+    })) return new Map();
+  return quantitiesInBaseUnits(order.items ?? []);
+}
+
+export function additionalOrderStockRequired(required: number, accepted: number) {
+  // The available balance already excludes the document allocation. Compare it
+  // with the extra demand directly; adding previously accepted stock could count it twice.
+  return Math.max(0, required - accepted);
 }
 
 export type AmendmentChange = { lineGuid?: string; productName: string; reason: string;

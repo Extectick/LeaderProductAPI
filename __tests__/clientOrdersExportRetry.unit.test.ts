@@ -14,7 +14,7 @@ import { exportOrder, markOrderExportFailure } from '../src/services/clientOrder
 import { buildQueuedOrderPayload } from '../src/modules/onec/onec.orderQueuePayload';
 import { getOnecLpAppClientOrder, postOnecLpAppClientOrder, putOnecLpAppClientOrder, pingOnecLpApp, OnecLpAppHttpError } from '../src/modules/onec/onec.lpApp.client';
 import { ATOMIC_ORDER_WRITE_PROTOCOL, OnecOrderWriteUncertainError } from '../src/modules/onec/onec.orderWriteSafety';
-import { getLiveClientOrder } from '../src/modules/clientOrders/clientOrders.onecLive';
+import { getLiveClientOrder, getLiveProductsByGuids } from '../src/modules/clientOrders/clientOrders.onecLive';
 import { CANCEL_FAILURE_POLICY, ClientOrderCancellationDenied } from '../src/modules/clientOrders/clientOrderCancellation';
 
 const order: any = { id: 'order', guid: 'app-order', revision: 3, status: 'QUEUED', syncState: 'QUEUED',
@@ -117,6 +117,81 @@ describe('new cancellation business denials without sticky document errors', () 
   });
 });
 afterEach(() => { delete process.env.CLIENT_ORDERS_EXPORT_STOCK_PREFLIGHT_DISABLED; });
+
+describe('stock preflight for a posted order', () => {
+  const documentGuid = '2633f2a4-6cb2-4c5b-9819-400736311a41';
+  const baseVersion = 'version-from-confirmed-document';
+  const line = (productGuid: string, quantity: number, lineGuid = productGuid) => ({
+    ...order.items[0], lineGuid, product: { guid: productGuid, name: productGuid },
+    quantity: new Prisma.Decimal(quantity), quantityBase: new Prisma.Decimal(quantity),
+  });
+  const amended = (items: typeof order.items, context = {}) => ({ ...order, isPostedIn1c: true, items, ...context });
+  const stock = (guid: string, available: number) => ({ guid, stock: { available } } as any);
+  function prepare(proposal: typeof order, liveOverrides = {}) {
+    delete process.env.CLIENT_ORDERS_EXPORT_STOCK_PREFLIGHT_DISABLED;
+    jest.mocked(prisma.order.findFirst).mockResolvedValue(proposal);
+    jest.mocked(prisma.orderEvent.findFirst).mockReset()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ eventType: 'ONEC_ORDER_PUSH_OK' } as any)
+      .mockResolvedValueOnce({ payload: { documentGuid, expectedOnecVersion: baseVersion } } as any);
+    jest.mocked(getLiveClientOrder).mockResolvedValue({
+      appGuid: order.guid, documentGuid, onecVersion: baseVersion, isPostedIn1c: true,
+      organization: order.organization, warehouse: order.warehouse, counterparty: order.counterparty,
+      items: [{ product: { guid: 'product' }, quantity: 2, quantityBase: 2 }],
+      ...liveOverrides,
+    } as any);
+    jest.mocked(postOnecLpAppClientOrder).mockResolvedValue({
+      item: { ...response().item, documentGuid, items: buildQueuedOrderPayload(proposal).items },
+    });
+  }
+
+  it('exports a new item without checking unchanged allocation again', async () => {
+    const proposal = amended([line('product', 2), line('cheesecake', 1)]);
+    prepare(proposal);
+    jest.mocked(getLiveProductsByGuids).mockResolvedValue([stock('cheesecake', 3)]);
+    await exportOrder(proposal);
+    expect(getLiveClientOrder).toHaveBeenCalledWith(documentGuid, expect.objectContaining({ appGuid: order.guid }));
+    expect(getLiveProductsByGuids).toHaveBeenCalledWith(expect.objectContaining({ productGuids: ['cheesecake'] }));
+    expect(postOnecLpAppClientOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects only the extra quantity of a product with an allocation', async () => {
+    const proposal = amended([line('product', 3), line('cheesecake', 1)]);
+    prepare(proposal);
+    jest.mocked(getLiveProductsByGuids).mockResolvedValue([stock('product', 0), stock('cheesecake', 3)]);
+    await expect(exportOrder(proposal)).rejects.toMatchObject({
+      cause: { itemErrors: [expect.objectContaining({ productGuid: 'product', requiredExtra: 1, acceptedInOrder: 2, available: 0 })] },
+    });
+    expect(postOnecLpAppClientOrder).not.toHaveBeenCalled();
+    expect(prisma.orderEvent.create).not.toHaveBeenCalled();
+  });
+
+  it('allows the increase if exactly the extra quantity is available', async () => {
+    const proposal = amended([line('product', 3)]);
+    prepare(proposal);
+    jest.mocked(getLiveProductsByGuids).mockResolvedValue([stock('product', 1)]);
+    await exportOrder(proposal);
+    expect(postOnecLpAppClientOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires all units at a different warehouse', async () => {
+    const proposal = amended([line('product', 2)], { warehouse: { guid: 'other-warehouse', name: 'other warehouse' } });
+    prepare(proposal);
+    jest.mocked(getLiveProductsByGuids).mockResolvedValue([stock('product', 1)]);
+    await expect(exportOrder(proposal)).rejects.toMatchObject({
+      cause: { itemErrors: [expect.objectContaining({ requiredExtra: 2, acceptedInOrder: 0 })] },
+    });
+    expect(postOnecLpAppClientOrder).not.toHaveBeenCalled();
+  });
+
+  it('does not rebase a queued amendment when 1C returns a newer version', async () => {
+    const proposal = amended([line('product', 2), line('cheesecake', 1)]);
+    prepare(proposal, { onecVersion: 'changed-by-another-manager' });
+    await expect(exportOrder(proposal)).rejects.toThrow('Заказ изменился в 1С');
+    expect(getLiveProductsByGuids).not.toHaveBeenCalled();
+    expect(postOnecLpAppClientOrder).not.toHaveBeenCalled();
+  });
+});
 
 describe('worker retry without duplicate creates', () => {
   it('partial save + legacy HTTP 500: one write, one readback, then terminal error', async () => {

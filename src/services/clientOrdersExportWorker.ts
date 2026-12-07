@@ -29,6 +29,7 @@ import {
 } from '../modules/onec/onec.orderWriteSafety';
 import { appendOrderEvent } from '../modules/orders/orderEvents';
 import { getLiveClientOrder, getLiveProductsByGuids } from '../modules/clientOrders/clientOrders.onecLive';
+import { additionalOrderStockRequired, quantitiesInBaseUnits, sameOrderStockScope } from '../modules/clientOrders/clientOrderAmendments';
 import { cancellationDocumentMatches, cancellationDenialMessage, ClientOrderCancellationDenied, deniedCancellationState, readCancelFailurePolicy } from '../modules/clientOrders/clientOrderCancellation';
 
 const LOCK_KEY = 'client-orders:export-worker:lock';
@@ -68,6 +69,8 @@ type ClientOrderExportItemError = {
   productGuid: string;
   productName: string;
   requiredBase: number;
+  requiredExtra?: number;
+  acceptedInOrder?: number;
   available: number;
   message: string;
 };
@@ -385,18 +388,39 @@ function validateOrderReadyForExport(order: QueuedOrderForExport) {
   }
 }
 
-function numberOrZero(value: Prisma.Decimal | number | string | null | undefined) {
-  if (value === null || value === undefined) return 0;
-  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
-  if (typeof value === 'string') {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  return value.toNumber();
-}
-
 function formatStockNumber(value: number) {
   return Number.isInteger(value) ? String(value) : value.toLocaleString('ru-RU', { maximumFractionDigits: 3 });
+}
+
+async function acceptedStockBeforeExport(order: QueuedOrderForExport): Promise<Map<string, number>> {
+  if (!order.guid || !order.isPostedIn1c) return new Map();
+  const baseline = await prisma.orderEvent.findFirst({
+    where: {
+      orderId: order.id,
+      OR: [
+        { eventType: 'ORDER_ONEC_WRITE_BASE', revision: order.revision },
+        { eventType: 'ONEC_ORDER_PUSH_OK', source: OrderEventSource.ONEC_ACK },
+      ],
+    },
+    orderBy: { createdAt: 'desc' },
+    select: { payload: true },
+  });
+  const proof = baseline?.payload as { documentGuid?: unknown; expectedOnecVersion?: unknown } | null;
+  const documentGuid = typeof proof?.documentGuid === 'string' ? proof.documentGuid : null;
+  const live = await getLiveClientOrder(documentGuid ?? order.guid, {
+    appGuid: order.guid,
+    managerGuid: order.createdByUser?.employeeProfile?.onecUserGuid ?? '',
+  });
+  if (live.appGuid?.toLowerCase() !== order.guid.toLowerCase()
+    || (documentGuid && live.documentGuid.toLowerCase() !== documentGuid.toLowerCase())
+    || (typeof proof?.expectedOnecVersion === 'string' && live.onecVersion !== proof.expectedOnecVersion)) {
+    throw new ClientOrderExportValidationError('Заказ изменился в 1С. Сверьте его актуальную версию и повторите отправку сохранённых правок.');
+  }
+  if (live.readOnly || live.hasRealization) {
+    throw new ClientOrderExportValidationError('Заказ в 1С доступен только для чтения. Последние правки сохранены в приложении.');
+  }
+  if (!live.isPostedIn1c || !sameOrderStockScope(live, order)) return new Map();
+  return quantitiesInBaseUnits(live.items);
 }
 
 async function validateOrderStockBeforeExport(order: QueuedOrderForExport) {
@@ -407,17 +431,14 @@ async function validateOrderStockBeforeExport(order: QueuedOrderForExport) {
   const activeItems = order.items.filter((item) => !item.isCancelled && item.product?.guid);
   if (!activeItems.length) return;
 
-  const requiredByProduct = new Map<string, { productGuid: string; productName: string; requiredBase: number }>();
-  for (const item of activeItems) {
-    const productGuid = item.product!.guid;
-    const current = requiredByProduct.get(productGuid) ?? {
-      productGuid,
-      productName: item.product!.name,
-      requiredBase: 0,
-    };
-    current.requiredBase += numberOrZero(item.quantityBase) || numberOrZero(item.quantity);
-    requiredByProduct.set(productGuid, current);
+  const accepted = await acceptedStockBeforeExport(order);
+  const proposed = quantitiesInBaseUnits(activeItems);
+  const requiredByProduct = new Map<string, number>();
+  for (const [productGuid, quantity] of proposed) {
+    const required = additionalOrderStockRequired(quantity, accepted.get(productGuid) ?? 0);
+    if (required > 0.000001) requiredByProduct.set(productGuid, required);
   }
+  if (!requiredByProduct.size) return;
 
   const products = await getLiveProductsByGuids({
     productGuids: [...requiredByProduct.keys()],
@@ -428,40 +449,33 @@ async function validateOrderStockBeforeExport(order: QueuedOrderForExport) {
     managerGuid: order.createdByUser?.employeeProfile?.onecUserGuid ?? undefined,
   });
   const liveByGuid = new Map(products.map((product) => [product.guid.toLowerCase(), product]));
-  const deficits: string[] = [];
   const itemErrors: ClientOrderExportItemError[] = [];
+  for (const [productGuid, requiredBase] of requiredByProduct) {
+    const available = liveByGuid.get(productGuid)?.stock?.available;
+    if (available == null || available + 0.000001 >= requiredBase) continue;
 
-  for (const item of requiredByProduct.values()) {
-    const liveProduct = liveByGuid.get(item.productGuid.toLowerCase());
-    const available = liveProduct?.stock?.available;
-    if (available === null || available === undefined) continue;
-    if (available + 0.000001 < item.requiredBase) {
-      deficits.push(
-        `${item.productName}: требуется ${formatStockNumber(item.requiredBase)}, доступно ${formatStockNumber(available)}`
-      );
-    }
-  }
-
-  if (deficits.length) {
-    for (const line of activeItems) {
-      const productGuid = line.product!.guid;
-      const total = requiredByProduct.get(productGuid);
-      const liveProduct = liveByGuid.get(productGuid.toLowerCase());
-      const available = liveProduct?.stock?.available;
-      if (!total || available === null || available === undefined || available + 0.000001 >= total.requiredBase) continue;
-      const lineRequired = numberOrZero(line.quantityBase) || numberOrZero(line.quantity);
+    const lines = activeItems.filter(line => line.product!.guid.toLowerCase() === productGuid);
+    const previousQuantity = accepted.get(productGuid) ?? 0;
+    const demand = previousQuantity > 0 ? 'нужно добавить' : 'требуется';
+    const message = `Недостаточно остатка: ${demand} ${formatStockNumber(requiredBase)}, доступно ${formatStockNumber(available)}.`;
+    for (const line of lines) {
       itemErrors.push({
         code: 'INSUFFICIENT_STOCK',
         lineGuid: line.lineGuid ?? null,
         productGuid,
         productName: line.product!.name,
-        requiredBase: lineRequired,
+        requiredBase,
+        ...(order.isPostedIn1c ? { requiredExtra: requiredBase, acceptedInOrder: previousQuantity } : {}),
         available,
-        message: `Недостаточно остатка: требуется ${formatStockNumber(lineRequired)}, доступно ${formatStockNumber(available)}.`,
+        message,
       });
     }
+  }
+
+  if (itemErrors.length) {
+    const deficits = [...new Set(itemErrors.map(item => `${item.productName}. ${item.message}`))];
     throw new ClientOrderExportValidationError(
-      `Заказ не отправлен в 1С: недостаточно доступного остатка на складе ${order.warehouse.name}. ${deficits.join('; ')}.`,
+      `Заказ не отправлен в 1С: недостаточно доступного остатка на складе ${order.warehouse.name}. ${deficits.join(' ')}`,
       itemErrors
     );
   }

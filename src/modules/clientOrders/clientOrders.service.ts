@@ -14,7 +14,7 @@ import { requestClientOrdersExportWakeup } from '../../services/clientOrdersExpo
 import { ErrorCodes } from '../../utils/apiResponse';
 import { appendOrderEvent } from '../orders/orderEvents';
 import { assertOrderIntegrity, OrderIntegrityError, lockOrderMutation, orderContentSnapshot, orderContentToken } from '../orders/orderIntegrity';
-import { acceptedOrderQuantities, amendmentAvailableQuantity, previewOrderAmendment } from './clientOrderAmendments';
+import { acceptedOrderQuantities, additionalOrderStockRequired, previewOrderAmendment } from './clientOrderAmendments';
 import { decimalToNumber, mapOrderDetail, orderDetailSelect, toDecimal } from '../orders/orderModel';
 import { invoiceShadowDetail, invoiceShadowListSnapshot, isInvoiceShadowOrder } from './clientOrders.invoiceShadow';
 import { clientOrderPayloadHash, proveAcceptedClientOperation, proveAcceptedSubmissionOperation } from './acceptedClientOperation';
@@ -402,6 +402,8 @@ export function latestExportValidationFromEvents(events: Array<{ eventType: stri
             productGuid: jsonString(record.productGuid),
             productName: jsonString(record.productName),
             requiredBase: jsonNumber(record.requiredBase),
+            ...(jsonNumber(record.requiredExtra) != null ? { requiredExtra: jsonNumber(record.requiredExtra) } : {}),
+            ...(jsonNumber(record.acceptedInOrder) != null ? { acceptedInOrder: jsonNumber(record.acceptedInOrder) } : {}),
             available: jsonNumber(record.available),
             message,
           }];
@@ -5673,8 +5675,7 @@ export async function validateOfflineSubmission(
       if (line.packageGuid && !pack) referenceStale('Упаковка', line.packageGuid);
       const multiplier = pack?.multiplier && pack.multiplier > 0 ? pack.multiplier : 1;
       const requiredBase = line.isCancelled ? 0 : Number(line.quantity) * multiplier;
-      const available = amendmentAvailableQuantity(Number(product.stock?.available ?? product.stock?.freeAvailable ?? 0),
-        acceptedQuantities.get(product.guid.toLowerCase()) ?? 0);
+      const available = Math.max(0, Number(product.stock?.available ?? product.stock?.freeAvailable ?? 0));
       const requirement = requirements.get(product.guid.toLowerCase()) ?? {
         productGuid: product.guid,
         name: product.name,
@@ -5689,8 +5690,13 @@ export async function validateOfflineSubmission(
     });
 
     const shortages = [...requirements.values()]
-      .filter((item) => item.required > item.available + 0.0001)
-      .map((item) => ({ ...item, shortage: item.required - item.available }));
+      .map(item => {
+        const accepted = acceptedQuantities.get(item.productGuid.toLowerCase()) ?? 0;
+        const required = additionalOrderStockRequired(item.required, accepted);
+        return { ...item, required, ...(accepted > 0 ? { requiredExtra: required, acceptedInOrder: accepted } : {}) };
+      })
+      .filter(item => item.required > item.available + 0.0001)
+      .map(item => ({ ...item, shortage: item.required - item.available }));
     if (shortages.length) {
       throw new ClientOrdersError(
         422,
