@@ -1,12 +1,13 @@
 import express from 'express';
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import prisma from '../../prisma/client';
 import { authenticateToken, authorizePermissions, type AuthRequest } from '../../middleware/auth';
 import { checkUserStatus } from '../../middleware/checkUserStatus';
 import { authorizeServiceAccess } from '../../middleware/serviceAccess';
 import { downloadBuffer } from '../../storage/minio';
 import { isShareToken, shareTokenHash } from './orderShare.model';
-import { getOwnedShare, presentOwnedShare, publishOrder, resolvePublicShare, sharedImageKey, sharingEnabled } from './orderShare.service';
+import { exportOrderOffer, getOwnedShare, presentOwnedShare, publishOrder, resolvePublicShare, sharedImageKey, sharingEnabled } from './orderShare.service';
 import { logShareError, presentShareError, type ShareOperation } from './orderShare.errors';
 
 const unavailable = { ok: false, message: 'Ссылка недоступна. Обратитесь к менеджеру.' };
@@ -15,6 +16,9 @@ const noStore: express.RequestHandler = (_req, res, next) => {
   res.set({ 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer', 'X-Robots-Tag': 'noindex, nofollow',
     'X-Content-Type-Options': 'nosniff', 'Access-Control-Expose-Headers': 'ETag, X-Request-ID',
     'X-Request-ID': res.locals.shareRequestId });
+  next();
+};
+const requireSharingEnabled: express.RequestHandler = (_req, res, next) => {
   if (!sharingEnabled()) { res.status(404).json(unavailable); return; }
   next();
 };
@@ -27,6 +31,24 @@ const handleError = (req: AuthRequest, res: express.Response, error: unknown, op
 
 export const orderShareManagerRouter = express.Router();
 orderShareManagerRouter.use(authenticateToken, checkUserStatus, authorizeServiceAccess('client_orders'), authorizePermissions(['manage_client_orders']), noStore);
+const exportOfferBody = z.strictObject({
+  format: z.enum(['xlsx', 'docx']),
+  revision: z.number().int().positive().max(2147483647).optional(),
+});
+orderShareManagerRouter.post('/:guid/export', async (req: AuthRequest, res) => {
+  try {
+    const guid = String((req.params as { guid: string }).guid);
+    const input = exportOfferBody.safeParse(req.body);
+    if (!guid || guid.length > 100 || !input.success) {
+      res.status(400).json({ ok: false, code: 'ORDER_OFFER_INVALID_INPUT', message: 'Укажите заказ и формат Excel или Word.' });
+      return;
+    }
+    const { format, revision } = input.data;
+    const data = await exportOrderOffer(guid, req.user!.userId, format, revision);
+    res.json({ ok: true, data });
+  } catch (error) { handleError(req, res, error, 'EXPORT'); }
+});
+orderShareManagerRouter.use(requireSharingEnabled);
 orderShareManagerRouter.get('/:guid/share', async (req: AuthRequest, res) => {
   try {
     const link = await getOwnedShare(String((req.params as any).guid), req.user!.userId);
@@ -49,7 +71,7 @@ orderShareManagerRouter.delete('/:guid/share', async (req: AuthRequest, res) => 
 });
 
 export const publicOrderRouter = express.Router();
-publicOrderRouter.use(noStore);
+publicOrderRouter.use(noStore, requireSharingEnabled);
 // A bounded per-process safety net; edge limits are also applied by nginx.
 const windows = new Map<string, { expires: number; count: number }>();
 publicOrderRouter.use((req, res, next) => {

@@ -8,6 +8,7 @@ import { createShareToken, decryptShareToken, encryptShareToken, projectShareOrd
 import { summarizeShareWeights } from './orderShare.weights';
 import { scheduleShareWeightRefresh } from './orderShare.weightRefresh';
 import { logShareError, ShareError } from './orderShare.errors';
+import { buildOrderOfferFile, type OrderOfferFormat } from './orderOffer.file';
 export { ShareError } from './orderShare.errors';
 
 // This select is intentionally independent of the employee order DTO.
@@ -23,6 +24,19 @@ export const publicOrderSelect = {
     package: { select: { guid: true, name: true, multiplier: true,
       unit: { select: { guid: true, name: true, symbol: true, code: true } } } },
     unit: { select: { guid: true, name: true, symbol: true, code: true } },
+  } },
+} satisfies Prisma.OrderSelect;
+
+const offerOrderSelect = {
+  ...publicOrderSelect,
+  revision: true,
+  generalDiscountAmount: true,
+  organization: { select: { name: true } },
+  items: { ...publicOrderSelect.items, select: {
+    ...publicOrderSelect.items.select,
+    discountPercent: true,
+    appliedDiscountPercent: true,
+    product: { select: { ...publicOrderSelect.items.select.product.select, article: true } },
   } },
 } satisfies Prisma.OrderSelect;
 
@@ -52,6 +66,30 @@ function savedInvoiceShadow(source: NonNullable<Awaited<ReturnType<typeof invoic
   const detail = documentGuid && matches ? restoreClientOrderDetailSnapshot(item, documentGuid) : null;
   if (!detail) throw new ShareError(503, 'Не удалось загрузить товары заказа. Попробуйте ещё раз.', 'ORDER_SNAPSHOT_UNAVAILABLE');
   return detail;
+}
+
+export async function exportOrderOffer(orderGuid: string, ownerId: number, format: OrderOfferFormat, revision?: number) {
+  const changed = () => new ShareError(409, 'Заказ изменился. Обновите документ и повторите выгрузку.', 'ORDER_CHANGED');
+  const local = await prisma.$transaction(async tx => {
+    const order = await tx.order.findUnique({ where: { guid: orderGuid }, select: offerOrderSelect });
+    if (!order) return null;
+    if (order.createdByUserId !== ownerId) throw new ShareError(404, 'Заказ недоступен.', 'ORDER_UNAVAILABLE');
+    if (revision !== order.revision) throw changed();
+    const shadow = await invoiceShadowSource(tx, order);
+    if (!shadow) return { order, revision: order.revision };
+    const detail = savedInvoiceShadow(shadow);
+    if (detail.counterparty?.guid !== order.counterparty?.guid) throw changed();
+    return {
+      order: { ...detail, status: order.status, organization: detail.organization ?? order.organization },
+      revision: order.revision,
+    };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+  if (local) return buildOrderOfferFile(local.order, format, orderGuid, local.revision);
+
+  const detail = await getClientOrderByGuid(orderGuid, ownerId);
+  if (detail.origin !== 'onec' || (detail.guid !== orderGuid && detail.documentGuid !== orderGuid)
+    || (revision !== undefined && detail.revision !== revision)) throw changed();
+  return buildOrderOfferFile(detail, format, orderGuid, null);
 }
 
 function publicShareOrigin() {
