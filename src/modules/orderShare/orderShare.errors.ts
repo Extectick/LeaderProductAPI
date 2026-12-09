@@ -12,7 +12,7 @@ export class ShareProjectionError extends ShareError {
   }
 }
 
-export type ShareOperation = 'CREATE' | 'MANAGER_READ' | 'REVOKE' | 'PUBLIC_READ' | 'IMAGE_READ' | 'REFRESH';
+export type ShareOperation = 'CREATE' | 'MANAGER_READ' | 'REVOKE' | 'PUBLIC_READ' | 'IMAGE_READ' | 'REFRESH' | 'EXPORT';
 type DiagnosticContext = { operation: ShareOperation; requestId?: string; orderGuid?: string; ownerId?: number };
 
 export function presentShareError(error: unknown) {
