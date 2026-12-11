@@ -1,6 +1,6 @@
 import { OrderStatus, OrderSyncState } from '@prisma/client';
 import { z } from 'zod';
-import { deliveryAddressProjectionSchema } from './onec.deliveryAddressContract';
+import { deliveryAddressImportSchema } from './onec.deliveryAddressContract';
 
 const envelope = {
   secret: z.string().min(1, 'secret is required'),
@@ -121,7 +121,7 @@ const counterpartySchema = z.object({
   defaultWarehouseGuid: z.string().optional(),
   defaultDeliveryAddressGuid: z.string().optional(),
   isActive: z.boolean().optional(),
-  addresses: z.array(deliveryAddressProjectionSchema).optional(),
+  addresses: z.array(deliveryAddressImportSchema).optional(),
   addressesComplete: z.boolean().optional(),
   addressesVersion: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   sourceUpdatedAt: nullableDate,

@@ -45,4 +45,14 @@ export const deliveryAddressProjectionSchema = projection.refine(validCoordinate
   message: 'Широта и долгота должны передаваться вместе',
 });
 
+// Historical WMS registry rows can have one zero ordinate. That source did
+// not provide a usable point, so keep any previously confirmed replica point.
+export const deliveryAddressImportSchema = z.preprocess(value => {
+  if (!value || typeof value !== 'object' || !('latitude' in value) || !('longitude' in value)) return value;
+  const { latitude, longitude } = value;
+  if (typeof latitude !== 'number' || typeof longitude !== 'number'
+    || !Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || (latitude !== 0 && longitude !== 0)) return value;
+  return { ...value, latitude: undefined, longitude: undefined, coordinatesUpdatedAt: undefined, coordinateSource: undefined };
+}, deliveryAddressProjectionSchema);
+
 export type DeliveryAddressProjection = z.infer<typeof deliveryAddressProjectionSchema>;

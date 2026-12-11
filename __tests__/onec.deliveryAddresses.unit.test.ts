@@ -1,3 +1,4 @@
+import { deliveryAddressProjectionSchema } from '../src/modules/onec/onec.deliveryAddressContract';
 import { applyCounterpartyAddresses, applyDeliveryAddressProjection, deliveryAddressOrderIdentity } from '../src/modules/onec/onec.deliveryAddresses';
 import { counterpartiesBatchSchema } from '../src/modules/onec/onec.schemas';
 
@@ -69,6 +70,20 @@ test('exchange accepts complete, empty and legacy addresses and validates coordi
   expect(parse(null, 82.92)).toBe(false);
   expect(parse(55.03)).toBe(false);
   expect(parse(90.01, 82.92)).toBe(false);
+});
+
+test('legacy WMS zero ordinate is ignored only by packet import', async () => {
+  const damaged = { ...item.addresses[0], addressId, version: 4, latitude: 55.03, longitude: 0,
+    coordinatesUpdatedAt: '2026-12-01T00:00:00Z', coordinateSource: 'onec' };
+  expect(deliveryAddressProjectionSchema.safeParse(damaged).success).toBe(false);
+  const batch = counterpartiesBatchSchema.parse({ secret: 'test', items: [{ ...item, addresses: [damaged] }] });
+  expect(batch.items[0].addresses?.[0]).toMatchObject({ latitude: undefined, longitude: undefined, coordinatesUpdatedAt: undefined });
+  tx.deliveryAddress.findMany.mockResolvedValueOnce([stored]);
+  await applyCounterpartyAddresses(tx as any, 'cp', batch.items[0], date);
+  expect(tx.deliveryAddress.update.mock.calls[0][0].data).not.toHaveProperty('latitude');
+  expect(counterpartiesBatchSchema.safeParse({
+    secret: 'test', items: [{ ...item, addresses: [{ ...damaged, latitude: 91 }] }],
+  }).success).toBe(false);
 });
 
 test('a deleted counterparty cannot reactivate an address', async () => {
