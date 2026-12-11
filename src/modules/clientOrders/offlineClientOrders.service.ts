@@ -73,7 +73,7 @@ async function managerGuidForUser(userId: number) {
 
 const activeContractWhere = { isActive: true, status: 'Действует' };
 const activeAgreementWhere = { isActive: true, status: 'Действует' };
-const accessibleCounterpartyWhere = (managerGuid: string): Prisma.CounterpartyWhereInput => ({
+export const accessibleCounterpartyWhere = (managerGuid: string): Prisma.CounterpartyWhereInput => ({
   isActive: true,
   OR: [
     { managerGuid },
@@ -212,17 +212,24 @@ export async function itemsForEntity(
           organization: { select: { guid: true } },
         },
       });
-    case 'delivery-addresses':
-      return db.deliveryAddress.findMany({
+    case 'delivery-addresses': {
+      const rows = await db.deliveryAddress.findMany({
         where: { isActive: true, counterpartyId: { in: await access.counterpartyIds() }, guid: { not: null } },
         orderBy: [{ guid: 'asc' }, { counterpartyId: 'asc' }],
         select: {
           guid: true, name: true, fullAddress: true, city: true, street: true,
           house: true, building: true, apartment: true, postcode: true, comment: true, kindName: true,
           isDefault: true, isActive: true, sourceUpdatedAt: true,
+          latitude: true, longitude: true, coordinatesUpdatedAt: true, coordinateSource: true,
+          sourceAddressId: true, sourceAddressVersion: true, sourceLocationVersion: true,
           counterparty: { select: { guid: true } },
         },
-      }) as Promise<Array<Record<string, unknown>>>;
+      });
+      return rows.map(({ sourceAddressId, sourceAddressVersion, sourceLocationVersion, ...row }) => ({
+        ...row, addressId: sourceAddressId, version: sourceAddressVersion == null ? null : Number(sourceAddressVersion),
+        locationVersion: sourceLocationVersion == null ? null : Number(sourceLocationVersion), canManage: false,
+      }));
+    }
     case 'price-types': {
       const guids = await access.priceTypeGuids();
       return db.priceType.findMany({
@@ -435,7 +442,7 @@ async function prepareOfflineProjection(managerGuid: string) {
         for (const entity of OFFLINE_DATASET_ENTITIES) {
           const large = entity === 'selling-prices' || entity === 'stock' || entity === 'manager-stock';
           const fingerprint = createHash('sha256').update(JSON.stringify({
-            version: 3, availabilityVersion: entity === 'stock' ? 2 : undefined, policy: policy?.fingerprint,
+            version: 3, addressProjectionVersion: entity === 'delivery-addresses' ? 1 : undefined, availabilityVersion: entity === 'stock' ? 2 : undefined, policy: policy?.fingerprint,
             catalog: large ? jsonSafe(catalog) : undefined,
             sources: sourceDependencies[entity].map(name => {
               const row = sourceByEntity.get(name);

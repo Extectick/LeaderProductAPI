@@ -9,7 +9,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import prisma from '../../prisma/client';
 import { cacheDelPrefix } from '../../utils/cache';
-import { applyCounterpartyAddresses } from './onec.deliveryAddresses';
+import { applyCounterpartyAddresses, deliveryAddressOrderIdentity, lockDeliveryAddressRevision } from './onec.deliveryAddresses';
 import {
   recordOfflineDatasetChanges,
   resetOfflineDataset,
@@ -102,6 +102,7 @@ async function resetPromotedOfflineDatasets(tx: TxClient, entities: BatchEntityC
   ]);
   if ((replaceMode && entities.some(entity => ['counterparties', 'contracts', 'agreements'].includes(entity)))
     || referenceRows.some(count => count > 0)) {
+    await lockDeliveryAddressRevision(tx);
     MANAGER_SCOPED_OFFLINE_ENTITIES.forEach((entity) => datasets.add(entity));
   }
   if (!replaceMode) {
@@ -1820,8 +1821,9 @@ async function applyCounterpartyDefaultLinks(
         if (item.defaultDeliveryAddressGuid) {
           const deliveryAddress = await tx.deliveryAddress.findFirst({
             where: {
-              guid: item.defaultDeliveryAddressGuid,
+              ...deliveryAddressOrderIdentity(item.defaultDeliveryAddressGuid),
               counterpartyId: counterparty.id,
+              isActive: true,
             },
             select: { id: true },
           });

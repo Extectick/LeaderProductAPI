@@ -142,6 +142,7 @@ export const PERMISSION_CATALOG: PermissionCatalogEntry[] = [
 
   { name: 'view_stock_balances', displayName: 'Просмотр остатков по складам', description: 'Разрешает просматривать остатки по складам, организациям и сериям.', groupKey: 'service_stock_balances' },
   { name: 'view_client_orders', displayName: 'Просмотр заказов клиентов', description: 'Разрешает просматривать менеджерские заказы клиентов и их статус синхронизации.', groupKey: 'service_client_orders' },
+  { name: 'manage_client_order_delivery_addresses', displayName: 'Управление адресами доставки', description: 'Разрешает добавлять, редактировать и удалять адреса доставки доступных контрагентов в 1С.', groupKey: 'service_client_orders' },
   { name: 'manage_client_orders', displayName: 'Управление заказами клиентов', description: 'Разрешает создавать, редактировать, отправлять и отменять заказы клиентов.', groupKey: 'service_client_orders' },
   { name: 'view_counterparty_card', displayName: 'Просмотр карточки контрагента', description: 'Разрешает открывать общую карточку контрагента.', groupKey: 'service_client_orders' },
   { name: 'view_counterparty_finance', displayName: 'Финансы контрагента', description: 'Разрешает просматривать взаиморасчёты и задолженность контрагента.', groupKey: 'service_client_orders' },

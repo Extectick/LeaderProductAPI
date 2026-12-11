@@ -104,6 +104,7 @@ model Counterparty {
   defaultContractId        String?
   defaultWarehouseId       String?
   defaultDeliveryAddressId String?
+  deliveryAddressSnapshotVersion BigInt?
 
   sourceUpdatedAt DateTime?
   lastSyncedAt    DateTime?
@@ -149,6 +150,19 @@ model DeliveryAddress {
   postcode    String?
   comment     String?
   kindName    String?
+  latitude    Float?
+  longitude   Float?
+  coordinateKey String?
+  coordinateSource String?
+  coordinatesUpdatedAt DateTime?
+  sourceOwnerGuid String?
+  sourceOwnerType String?
+  sourceAddressId String?
+  sourceAddressVersion BigInt?
+  sourceLocationVersion BigInt?
+  sourceSnapshotVersion BigInt?
+  legacyGuids String[] @default([])
+  staleGuids  String[] @default([])
 
   isDefault Boolean @default(false)
   isActive  Boolean @default(true)
@@ -167,9 +181,29 @@ model DeliveryAddress {
 
   @@index([counterpartyId])
   @@unique([counterpartyId, guid])
+  @@unique([counterpartyId, sourceAddressId])
   @@index([guid])
   @@index([isActive])
   @@index([sourceUpdatedAt])
+}
+
+model DeliveryAddressOperation {
+  id              String   @id
+  userId          Int
+  counterpartyGuid String
+  action          String
+  requestHash     String
+  targetAddressId  String?
+  changesLocation Boolean  @default(false)
+  request          Json?
+  result           Json?
+  state            String   @default("pending")
+  attemptedAt      DateTime?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([userId, counterpartyGuid])
+  @@index([targetAddressId, state])
 }
 
 model ProductGroup {
@@ -782,6 +816,7 @@ model Order {
   contractId           String?
   warehouseId          String?
   deliveryAddressId    String?
+  deliveryAddressSnapshot Json?
   organizationId       String?
   priceTypeId          String?
   createdByUserId      Int?
@@ -835,6 +870,7 @@ model Order {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@index([deliveryAddressId])
   @@index([counterpartyId])
   @@index([agreementId])
   @@index([contractId])

@@ -1,3 +1,4 @@
+import { currentOrderAddressMatches, readOrderDeliveryAddress } from '../modules/orders/orderDeliveryAddress';
 import {
   OrderEventSource,
   OrderSource,
@@ -365,6 +366,9 @@ function validateOrderReadyForExport(order: QueuedOrderForExport) {
   if (!order.contract?.guid) errors.push('договор');
   if (!order.warehouse?.guid) errors.push('склад');
   if (!order.deliveryAddress?.guid) errors.push('адрес доставки');
+  else if (!currentOrderAddressMatches(readOrderDeliveryAddress(order.deliveryAddressSnapshot), order.deliveryAddress)) {
+    throw new ClientOrderExportValidationError('Заказ не отправлен в 1С: адрес доставки изменён. Выберите адрес заново.');
+  }
   if (!order.deliveryDate) errors.push('дата отгрузки');
 
   const activeItems = order.items.filter((item) => !item.isCancelled);

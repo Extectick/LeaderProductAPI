@@ -1,4 +1,5 @@
-import { Prisma } from '@prisma/client';
+import { currentOrderAddressMatches, readOrderDeliveryAddress } from './orderDeliveryAddress';
+import { OrderStatus, Prisma } from '@prisma/client';
 import { orderContentToken } from './orderIntegrity';
 
 export const decimalToNumber = (value: unknown): number | null => {
@@ -135,6 +136,7 @@ export const orderDetailSelect = {
       isPickup: true,
     },
   },
+  deliveryAddressSnapshot: true,
   deliveryAddress: {
     select: {
       guid: true,
@@ -143,6 +145,7 @@ export const orderDetailSelect = {
       city: true,
       street: true,
       house: true,
+      comment: true, latitude: true, longitude: true, staleGuids: true,
       isActive: true,
     },
   },
@@ -254,6 +257,11 @@ export type OrderDetailRecord = Prisma.OrderGetPayload<{ select: typeof orderDet
 
 export function mapOrderDetail(order: OrderDetailRecord) {
   const invoiceAggregate = mapInvoiceAggregate(order.invoiceRequested, order.invoices);
+  const frozenAddress = readOrderDeliveryAddress(order.deliveryAddressSnapshot);
+  const activeAddress = order.deliveryAddress;
+  const displayAddress = (order.status !== OrderStatus.DRAFT
+    || !activeAddress || !currentOrderAddressMatches(frozenAddress, activeAddress))
+    ? (frozenAddress ?? activeAddress) : activeAddress;
   return {
     contentToken: orderContentToken(order),
     guid: order.guid,
@@ -324,7 +332,7 @@ export function mapOrderDetail(order: OrderDetailRecord) {
       : null,
     contract: order.contract,
     warehouse: order.warehouse,
-    deliveryAddress: order.deliveryAddress,
+    deliveryAddress: readOrderDeliveryAddress(displayAddress),
     organization: order.organization,
     priceType: order.priceType,
     createdByUser: order.createdByUser

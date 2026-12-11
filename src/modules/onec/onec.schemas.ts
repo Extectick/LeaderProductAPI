@@ -1,5 +1,6 @@
 import { OrderStatus, OrderSyncState } from '@prisma/client';
 import { z } from 'zod';
+import { deliveryAddressProjectionSchema } from './onec.deliveryAddressContract';
 
 const envelope = {
   secret: z.string().min(1, 'secret is required'),
@@ -86,23 +87,6 @@ export const stockBatchSchema = z.object({
   items: z.array(stockItemSchema).min(1),
 });
 
-const addressSchema = z.object({
-  guid: z.string().optional(),
-  name: z.string().optional(),
-  fullAddress: z.string().min(1),
-  comment: z.string().nullable().optional(),
-  kindName: z.string().nullable().optional(),
-  city: z.string().nullable().optional(),
-  street: z.string().nullable().optional(),
-  house: z.string().nullable().optional(),
-  building: z.string().nullable().optional(),
-  apartment: z.string().nullable().optional(),
-  postcode: z.string().nullable().optional(),
-  isDefault: z.boolean().optional(),
-  isActive: z.boolean().optional(),
-  sourceUpdatedAt: nullableDate,
-});
-
 const counterpartySchema = z.object({
   guid: z.string().min(1),
   name: z.string().min(1),
@@ -137,8 +121,9 @@ const counterpartySchema = z.object({
   defaultWarehouseGuid: z.string().optional(),
   defaultDeliveryAddressGuid: z.string().optional(),
   isActive: z.boolean().optional(),
-  addresses: z.array(addressSchema).optional(),
+  addresses: z.array(deliveryAddressProjectionSchema).optional(),
   addressesComplete: z.boolean().optional(),
+  addressesVersion: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   sourceUpdatedAt: nullableDate,
 }).refine(item => !item.addressesComplete || (Array.isArray(item.addresses)
   && item.addresses.every(address => !!address.guid?.trim())), {

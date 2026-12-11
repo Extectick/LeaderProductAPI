@@ -87,7 +87,7 @@ export function authenticateToken(req: AuthRequest, res: Response, next: NextFun
 /**
  * Собирает все названия ролей с учётом иерархии (по имени роли).
  */
-async function getRoleHierarchyByName(roleName: string): Promise<Set<string>> {
+export async function getRoleHierarchyByName(roleName: string): Promise<Set<string>> {
   const names = new Set<string>();
   let current: string | null = roleName;
 

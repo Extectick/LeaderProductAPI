@@ -1,3 +1,7 @@
+import { currentOrderAddressMatches, readOrderDeliveryAddress } from '../orders/orderDeliveryAddress';
+import {
+  applyDeliveryAddressProjection, deliveryAddressForOrders, deliveryAddressOrderIdentity, lockDeliveryAddressOwner,
+} from '../onec/onec.deliveryAddresses';
 import {
   ClientOrderDeliveryDateMode,
   OrderEventSource,
@@ -44,6 +48,7 @@ import {
   findLiveAgreement,
   findLiveContract,
   findLiveCounterparty,
+  deliveryAddressFromLive,
   findLiveDeliveryAddress,
   findLiveOrganization,
   findLivePriceType,
@@ -113,7 +118,9 @@ type ClientOrdersErrorCode =
   | ErrorCodes.PRICE_REVIEW_REQUIRED
   | ErrorCodes.STOCK_SHORTAGE
   | ErrorCodes.REFERENCE_STALE
-  | ErrorCodes.ONEC_UNAVAILABLE;
+  | ErrorCodes.ONEC_UNAVAILABLE
+  | ErrorCodes.INVALID_ADDRESS_SUGGESTION
+  | ErrorCodes.ADDRESS_VERSION_CONFLICT;
 
 type Tx = Prisma.TransactionClient;
 
@@ -1357,7 +1364,7 @@ async function loadWarehouseByGuid(tx: Tx, guid: string) {
 
 async function loadDeliveryAddressByGuid(tx: Tx, guid: string, counterpartyGuid: string) {
   const address = await tx.deliveryAddress.findFirst({
-    where: { OR: [{ guid }, { id: guid }], counterparty: { guid: counterpartyGuid } },
+    where: { ...deliveryAddressOrderIdentity(guid), counterparty: { guid: counterpartyGuid } },
     select: {
       id: true,
       guid: true,
@@ -1375,6 +1382,31 @@ async function loadDeliveryAddressByGuid(tx: Tx, guid: string, counterpartyGuid:
   }
 
   return address;
+}
+
+async function captureOrderDeliveryAddress(tx: Tx, addressId?: string | null, previous?: unknown, submitting = false) {
+  if (!addressId) return Prisma.DbNull;
+  const owner = await tx.deliveryAddress.findUnique({ where: { id: addressId }, select: { counterpartyId: true } });
+  if (!owner) return Prisma.DbNull;
+  if (submitting) await lockDeliveryAddressOwner(tx, owner.counterpartyId);
+  const address = await tx.deliveryAddress.findUnique({
+    where: { id: addressId },
+    select: {
+      guid: true, name: true, fullAddress: true, city: true, street: true, house: true,
+      comment: true, latitude: true, longitude: true, isActive: true, staleGuids: true,
+    },
+  });
+  if (!address) return Prisma.DbNull;
+  if (submitting) {
+    if (!currentOrderAddressMatches(readOrderDeliveryAddress(previous), address)) {
+      throw new ClientOrdersError(409, ErrorCodes.REFERENCE_STALE, 'Адрес доставки изменён. Обновите список и выберите адрес заново.');
+    }
+    const pending = await tx.deliveryAddressOperation.findFirst({
+      where: { targetAddressId: addressId, changesLocation: true, state: 'pending' }, select: { id: true },
+    });
+    if (pending) throw new ClientOrdersError(409, ErrorCodes.REFERENCE_STALE, '1С проверяет изменение адреса доставки. Обновите список адресов перед отправкой заказа.');
+  }
+  return readOrderDeliveryAddress(address) ?? Prisma.DbNull;
 }
 
 async function loadPriceTypeById(tx: Tx, id: string) {
@@ -1693,33 +1725,9 @@ async function upsertLiveDeliveryAddress(
   sourceUpdatedAt: Date
 ) {
   if (!item?.guid || !counterpartyId) return null;
-  return tx.deliveryAddress.upsert({
-    where: { counterpartyId_guid: { counterpartyId, guid: item.guid } },
-    create: {
-      guid: item.guid,
-      counterpartyId,
-      name: item.name ?? null,
-      fullAddress: safeLiveName(item.fullAddress, item.guid),
-      comment: item.comment ?? item.deliveryComment ?? undefined,
-      kindName: item.kindName ?? item.contactInfoKind ?? undefined,
-      isDefault: item.isDefault,
-      isActive: item.isActive,
-      sourceUpdatedAt,
-      lastSyncedAt: sourceUpdatedAt,
-    },
-    update: {
-      counterpartyId,
-      name: item.name ?? null,
-      fullAddress: safeLiveName(item.fullAddress, item.guid),
-      comment: item.comment ?? item.deliveryComment ?? undefined,
-      kindName: item.kindName ?? item.contactInfoKind ?? undefined,
-      isDefault: item.isDefault,
-      isActive: item.isActive,
-      sourceUpdatedAt,
-      lastSyncedAt: sourceUpdatedAt,
-    },
-    select: { id: true, guid: true, fullAddress: true, counterpartyId: true, isActive: true },
-  });
+  const source = deliveryAddressFromLive(item);
+  await lockDeliveryAddressOwner(tx, counterpartyId);
+  return applyDeliveryAddressProjection(tx, counterpartyId, source, sourceUpdatedAt);
 }
 
 async function upsertLiveUnit(
@@ -1931,6 +1939,18 @@ async function loadLiveReferenceWithCache<T>(
 }
 
 async function loadLiveDeliveryAddressForOrderMaterialization(guid: string, counterpartyGuid: string) {
+  const projected = await prisma.deliveryAddress.findFirst({
+    where: {
+      counterparty: { guid: counterpartyGuid },
+      OR: [{ AND: [deliveryAddressOrderIdentity(guid), { sourceAddressId: { not: null } }] }, { staleGuids: { has: guid } }],
+    },
+  });
+  if (projected) {
+    if (!projected.isActive || projected.staleGuids.includes(guid)) {
+      throw new ClientOrdersError(409, ErrorCodes.REFERENCE_STALE, 'Адрес доставки изменён. Обновите список и выберите адрес заново.');
+    }
+    return deliveryAddressForOrders(projected, counterpartyGuid, false);
+  }
   try {
     const liveValue = await findLiveDeliveryAddress(guid, counterpartyGuid);
     if (liveValue) return liveValue;
@@ -2103,30 +2123,9 @@ async function findCachedAgreement(guid: string): Promise<LiveAgreement | null> 
 
 async function findCachedDeliveryAddress(guid: string, counterpartyGuid: string): Promise<LiveDeliveryAddress | null> {
   const item = await prisma.deliveryAddress.findFirst({
-    where: { guid, counterparty: { guid: counterpartyGuid } },
-    select: {
-      guid: true,
-      name: true,
-      fullAddress: true,
-      comment: true,
-      kindName: true,
-      isDefault: true,
-      isActive: true,
-      counterparty: { select: { guid: true } },
-    },
+    where: { ...deliveryAddressOrderIdentity(guid), counterparty: { guid: counterpartyGuid } },
   });
-  return item
-    ? {
-        guid: item.guid,
-        name: item.name,
-        fullAddress: item.fullAddress,
-        comment: item.comment,
-        kindName: item.kindName,
-        counterpartyGuid: item.counterparty.guid,
-        isDefault: item.isDefault,
-        isActive: item.isActive,
-      }
-    : null;
+  return item ? deliveryAddressForOrders(item, counterpartyGuid, false) : null;
 }
 
 async function loadLiveProductsForOrderMaterialization(
@@ -4077,11 +4076,22 @@ export async function getClientOrderSettings(userId: number) {
   });
 }
 
+async function deliveryAddressCacheRevision() {
+  if (!['1', 'true'].includes(process.env.CLIENT_ORDERS_DELIVERY_ADDRESS_MANAGEMENT_ENABLED ?? '')) return undefined;
+  const state = await prisma.offlineDatasetState.findUnique({
+    where: { scopeKey_entity: { scopeKey: 'client-orders', entity: 'delivery-addresses' } },
+    select: { epoch: true, currentRevision: true },
+  });
+  return state ? `${state.epoch}:${state.currentRevision}` : undefined;
+}
+
 export async function getClientOrderReferenceDetails(params: ClientOrderReferenceDetailsParams) {
+  const addressRevision = params.kind === 'delivery-address' || params.kind === 'counterparty'
+    ? await deliveryAddressCacheRevision() : undefined;
   return onecLive(
     () => readThroughClientOrdersCache(
       'reference-details',
-      params,
+      { ...params, addressRevision },
       CLIENT_ORDERS_CACHE_TTL.referenceDetails,
       () => getLiveReferenceDetails(params)
     ),
@@ -4636,13 +4646,14 @@ function mapLiveDefaults(defaults: LiveClientOrderDefaults, deliveryDateResoluti
 }
 
 export async function getClientOrderDefaults(userId: number, query: ClientOrderDefaultsQuery) {
+  const addressRevision = await deliveryAddressCacheRevision();
   const settings = await getRawClientOrderSettings(userId);
   const deliveryDateResolution = resolveDeliveryDateSettings(settings);
   try {
     const defaults = await onecLive(
       () => readThroughClientOrdersCache(
         'defaults',
-        query,
+        { ...query, addressRevision },
         CLIENT_ORDERS_CACHE_TTL.defaults,
         async () => {
           const liveDefaults = await getLiveClientOrderDefaults(query);
@@ -4696,10 +4707,11 @@ export async function getClientOrderDefaults(userId: number, query: ClientOrderD
 }
 
 export async function getClientOrdersReferenceData(query: ClientOrdersReferenceDataQuery) {
+  const addressRevision = await deliveryAddressCacheRevision();
   return onecLive(
     () => readThroughClientOrdersCache(
       'reference-data',
-      query,
+      { ...query, addressRevision },
       CLIENT_ORDERS_CACHE_TTL.referenceData,
       () => getLiveReferenceData(query)
     ),
@@ -4939,10 +4951,11 @@ export async function getClientOrdersPriceTypes(query: ClientOrdersPriceTypesQue
 }
 
 export async function getClientOrdersDeliveryAddresses(query: ClientOrdersDeliveryAddressesQuery) {
+  const addressRevision = await deliveryAddressCacheRevision();
   return onecLive(
     () => readThroughClientOrdersCache(
       'delivery-addresses',
-      query,
+      { ...query, addressRevision },
       CLIENT_ORDERS_CACHE_TTL.deliveryAddresses,
       () => getLiveDeliveryAddresses(query)
     ),
@@ -5582,7 +5595,7 @@ async function validateOfflineSubmission(
       body.warehouseGuid ? findLiveWarehouse(body.warehouseGuid) : Promise.resolve(null),
       body.priceTypeGuid ? findLivePriceType(body.priceTypeGuid) : Promise.resolve(null),
       body.deliveryAddressGuid
-        ? findLiveDeliveryAddress(body.deliveryAddressGuid, body.counterpartyGuid)
+        ? loadLiveDeliveryAddressForOrderMaterialization(body.deliveryAddressGuid, body.counterpartyGuid)
         : Promise.resolve(null),
       getLiveProductsByGuids({
         productGuids: [...new Set(body.items.map((item) => item.productGuid))],
@@ -5926,6 +5939,7 @@ export async function putClientOrderByClientId(
         contractId: true,
         warehouseId: true,
         deliveryAddressId: true,
+        deliveryAddressSnapshot: true,
         deliveryDate: true,
         items: { select: { quantity: true, basePrice: true, isCancelled: true } },
       },
@@ -5976,6 +5990,7 @@ export async function putClientOrderByClientId(
           syncState: OrderSyncState.QUEUED,
           queuedAt,
           submitRequestedAt: queuedAt,
+          deliveryAddressSnapshot: await captureOrderDeliveryAddress(tx, existing.deliveryAddressId, existing.deliveryAddressSnapshot, true),
           deliveryMethod: resolveDraftDeliveryMethod(existing.deliveryMethod, null, existing.number1c),
           exportAttempts: 0,
           lastExportError: null,
@@ -6048,6 +6063,7 @@ export async function putClientOrderByClientId(
       contractId: context.contract?.id ?? context.agreement?.contractId ?? null,
       warehouseId: context.warehouse?.id ?? context.agreement?.warehouseId ?? null,
       deliveryAddressId: context.deliveryAddress?.id ?? null,
+      deliveryAddressSnapshot: await captureOrderDeliveryAddress(tx, context.deliveryAddress?.id, undefined, shouldQueue),
       priceTypeId: context.priceType?.id ?? null,
       comment: body.comment ?? null,
       deliveryDate,
@@ -6170,6 +6186,7 @@ export async function createClientOrder(userId: number, body: ClientOrderCreateB
         contractId: context.contract?.id ?? context.agreement?.contractId ?? null,
         warehouseId: context.warehouse?.id ?? context.agreement?.warehouseId ?? null,
         deliveryAddressId: context.deliveryAddress?.id ?? null,
+        deliveryAddressSnapshot: await captureOrderDeliveryAddress(tx, context.deliveryAddress?.id),
         priceTypeId: context.priceType?.id ?? null,
         createdByUserId: userId,
         comment: body.comment ?? null,
@@ -6521,6 +6538,7 @@ export async function updateClientOrder(guid: string, userId: number, body: Clie
         contractId: context.contract?.id ?? context.agreement?.contractId ?? null,
         warehouseId: context.warehouse?.id ?? context.agreement?.warehouseId ?? null,
         deliveryAddressId: context.deliveryAddress?.id ?? null,
+        deliveryAddressSnapshot: await captureOrderDeliveryAddress(tx, context.deliveryAddress?.id, undefined, queueState.shouldQueueForExport),
         priceTypeId: context.priceType?.id ?? null,
         comment: body.comment ?? null,
         deliveryDate: body.deliveryDate ?? defaultDeliveryDate(),
@@ -6592,6 +6610,7 @@ export async function submitClientOrder(guid: string, userId: number, body: Clie
         contractId: true,
         warehouseId: true,
         deliveryAddressId: true,
+        deliveryAddressSnapshot: true,
         deliveryDate: true,
         deliveryMethod: true,
         number1c: true,
@@ -6655,6 +6674,7 @@ export async function submitClientOrder(guid: string, userId: number, body: Clie
         syncState: OrderSyncState.QUEUED,
         queuedAt,
         submitRequestedAt: queuedAt,
+        deliveryAddressSnapshot: await captureOrderDeliveryAddress(tx, order.deliveryAddressId, order.deliveryAddressSnapshot, true),
         deliveryMethod: order.status === OrderStatus.DRAFT
           ? resolveDraftDeliveryMethod(order.deliveryMethod, null, order.number1c) : undefined,
         cancelRequestedAt: null,
@@ -6772,6 +6792,8 @@ export async function retryClientOrderExport(guid: string, userId: number, body:
         syncState: true,
         source: true,
         hasRealization: true,
+        deliveryAddressId: true,
+        deliveryAddressSnapshot: true,
         items: { select: { id: true, isCancelled: true, quantity: true, basePrice: true } },
       },
     });
@@ -6801,6 +6823,7 @@ export async function retryClientOrderExport(guid: string, userId: number, body:
         status: OrderStatus.QUEUED,
         syncState: OrderSyncState.QUEUED,
         queuedAt,
+        deliveryAddressSnapshot: await captureOrderDeliveryAddress(tx, order.deliveryAddressId, order.deliveryAddressSnapshot, true),
         sentTo1cAt: null,
         lastExportError: null,
         last1cError: null,

@@ -220,6 +220,19 @@ async function callOnecLpApp(path: string, options: { method?: string; query?: O
   }
 }
 
+export function mutateOnecLpAppDeliveryAddress(body: unknown) {
+  return callOnecLpApp('/delivery-addresses/mutate', {
+    method: 'POST', body, timeoutMs: getProfileTimeoutMs('ONEC_LP_APP_ADDRESS_WRITE_TIMEOUT_MS', 8_000),
+  });
+}
+
+export function getOnecLpAppDeliveryAddressOperation(counterpartyGuid: string, operationId: string) {
+  return callOnecLpApp('/delivery-addresses/operation', {
+    query: { counterpartyGuid, operationId },
+    timeoutMs: getProfileTimeoutMs('ONEC_LP_APP_ADDRESS_STATUS_TIMEOUT_MS', 5_000),
+  });
+}
+
 function buildBinaryHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: '*/*',

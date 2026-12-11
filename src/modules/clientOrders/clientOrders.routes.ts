@@ -1,8 +1,14 @@
+import { rateLimit } from '../../middleware/rateLimit';
 import express from 'express';
 import { acceptClientOrderSubmissionBatch, getClientOrderSubmissionStatuses, getClientOrderSubmissionOrder, submissionsBatchSchema, submissionsStatusSchema } from './clientOrderSubmissions';
 import { wakeClientOrderSubmissionWorker } from '../../services/clientOrderSubmissionWorker';
 import { getStoredClientOrderForSubmission } from './clientOrders.service';
 import { getCustomerPurchaseHistory, purchaseHistoryQuerySchema } from './customerPurchaseHistory';
+import {
+  deliveryAddressMutationSchema, deliveryAddressOperationSchema, deliveryAddressSuggestionQuerySchema,
+  getDeliveryAddressOperation, getManagedDeliveryAddressList, manageDeliveryAddressPermission,
+  mutateDeliveryAddress, suggestDeliveryAddresses,
+} from './deliveryAddressManagement';
 import { OrderIntegrityError } from '../orders/orderIntegrity';
 import { draftBackupSchema, DraftBackupConflict, getDraftBackup, saveDraftBackup } from './clientOrderDraftBackups';
 import { ZodError } from 'zod';
@@ -340,6 +346,40 @@ router.get('/warehouses', authorizePermissions(['view_client_orders']), async (r
   }
 });
 
+const authorizeAddressManagement = authorizePermissions(['manage_client_orders', manageDeliveryAddressPermission]);
+
+router.get('/delivery-addresses/suggestions', authorizeAddressManagement, rateLimit({ limit: 90 }), async (req: AuthRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const query = deliveryAddressSuggestionQuerySchema.parse(req.query);
+    return res.json(successResponse(await suggestDeliveryAddresses(req.user!, query)));
+  } catch (err) {
+    return handleError(res, err, 'Ошибка поиска адресов доставки');
+  }
+});
+
+router.post('/delivery-addresses/mutate', authorizeAddressManagement, async (req: AuthRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const body = deliveryAddressMutationSchema.parse(req.body);
+    const result = await mutateDeliveryAddress(req.user!, body);
+    return res.status(result.state === 'pending' ? 202 : 200).json(successResponse(result));
+  } catch (err) {
+    return handleError(res, err, 'Ошибка изменения адреса доставки');
+  }
+});
+
+router.get('/delivery-addresses/operation', authorizeAddressManagement, async (req: AuthRequest, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const query = deliveryAddressOperationSchema.parse(req.query);
+    const result = await getDeliveryAddressOperation(req.user!, query);
+    return res.json(successResponse(result));
+  } catch (err) {
+    return handleError(res, err, 'Ошибка проверки изменения адреса доставки');
+  }
+});
+
 router.get('/delivery-addresses', authorizePermissions(['view_client_orders']), async (req: AuthRequest, res) => {
   const parsed = clientOrdersDeliveryAddressesQuerySchema.safeParse(req.query);
   if (!parsed.success) {
@@ -347,10 +387,11 @@ router.get('/delivery-addresses', authorizePermissions(['view_client_orders']), 
   }
 
   try {
-    const result = await getClientOrdersDeliveryAddresses(parsed.data);
+    const managed = await getManagedDeliveryAddressList(req.user!, parsed.data);
+    const result = managed ?? await getClientOrdersDeliveryAddresses(parsed.data);
     return res.json(
       successResponse(
-        { items: result.items },
+        { items: result.items, canManage: managed?.canManage ?? false, canAdd: managed?.canAdd ?? false },
         'Адреса доставки для заказов клиентов',
         pagedMeta(result.total, result.items.length, result.limit, result.offset)
       )

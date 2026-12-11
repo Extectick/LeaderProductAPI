@@ -1,3 +1,4 @@
+import { deliveryAddressProjectionSchema, type DeliveryAddressProjection } from '../onec/onec.deliveryAddressContract';
 import { availableStockForManager } from './stockAvailability';
 import {
   getOnecLpAppAgreements,
@@ -164,6 +165,18 @@ export type LiveDeliveryAddress = {
   fullAddress: string;
   deliveryNumber?: string | null;
   number?: string | null;
+  addressId?: string | null;
+  version?: number | null;
+  locationVersion?: number | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  coordinateSource?: string | null;
+  coordinatesUpdatedAt?: Date | null;
+  ownerGuid?: DeliveryAddressProjection['ownerGuid'];
+  ownerType?: DeliveryAddressProjection['ownerType'];
+  previousGuid?: string;
+  legacyGuids?: string[];
+  coordinateKey?: string | null;
   comment?: string | null;
   deliveryComment?: string | null;
   kindName?: string | null;
@@ -919,6 +932,17 @@ function mapAgreement(record: AnyRecord): LiveAgreement | null {
   };
 }
 
+export function deliveryAddressFromLive(item: LiveDeliveryAddress) {
+  return deliveryAddressProjectionSchema.parse({
+    ...item, guid: item.guid ?? undefined, addressId: item.addressId ?? undefined,
+    version: item.version ?? undefined, locationVersion: item.locationVersion ?? undefined,
+    name: item.name ?? undefined, fullAddress: item.fullAddress.trim() || item.guid,
+    comment: item.comment ?? item.deliveryComment ?? undefined,
+    kindName: item.kindName ?? item.contactInfoKind ?? undefined,
+    coordinatesUpdatedAt: item.coordinatesUpdatedAt?.toISOString() ?? undefined,
+  });
+}
+
 function mapDeliveryAddress(record: AnyRecord): LiveDeliveryAddress | null {
   const guid = entityGuid(record, ['guid', 'id']);
   const fullAddress = text(record, ['fullAddress', 'address', 'Адрес'], null);
@@ -927,10 +951,20 @@ function mapDeliveryAddress(record: AnyRecord): LiveDeliveryAddress | null {
   const kindName = text(record, ['kindName', 'contactInfoKind', 'ВидАдреса', 'Вид'], null);
   const deliveryNumber = text(record, ['deliveryNumber', 'number', 'НомерАдресаДоставки'], null) ?? extractDeliveryAddressNumber(kindName);
   if (!guid && !fullAddress) return null;
+  const source = deliveryAddressProjectionSchema.safeParse({ ...record, guid: guid ?? undefined, fullAddress: fullAddress ?? name ?? guid });
+  const metadata = source.success ? source.data : undefined;
+
   return {
     guid,
     name,
     fullAddress: fullAddress ?? name ?? guid ?? '',
+    ...(metadata ? {
+      addressId: metadata.addressId, version: metadata.version, locationVersion: metadata.locationVersion,
+      latitude: metadata.latitude, longitude: metadata.longitude, coordinateSource: metadata.coordinateSource,
+      coordinatesUpdatedAt: metadata.coordinatesUpdatedAt, coordinateKey: metadata.coordinateKey,
+      ownerGuid: metadata.ownerGuid, ownerType: metadata.ownerType, previousGuid: metadata.previousGuid,
+      legacyGuids: metadata.legacyGuids,
+    } : {}),
     deliveryNumber,
     number: deliveryNumber,
     comment,

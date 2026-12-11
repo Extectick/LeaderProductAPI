@@ -1,3 +1,4 @@
+import { readOrderDeliveryAddress } from '../orders/orderDeliveryAddress';
 import { Prisma } from '@prisma/client';
 
 export const queuedOrderSelect = {
@@ -51,8 +52,9 @@ export const queuedOrderSelect = {
   warehouse: {
     select: { guid: true, name: true, isActive: true, isDefault: true, isPickup: true },
   },
+  deliveryAddressSnapshot: true,
   deliveryAddress: {
-    select: { guid: true, name: true, fullAddress: true, isActive: true },
+    select: { guid: true, name: true, fullAddress: true, isActive: true, staleGuids: true },
   },
   organization: {
     select: { guid: true, name: true, code: true, isActive: true },
@@ -196,7 +198,7 @@ export function buildQueuedOrderPayload(order: QueuedOrderForExport) {
     agreement: order.agreement,
     contract: order.contract,
     warehouse: order.warehouse,
-    deliveryAddress: order.deliveryAddress,
+    deliveryAddress: readOrderDeliveryAddress(order.deliveryAddressSnapshot) ?? readOrderDeliveryAddress(order.deliveryAddress),
     organization: order.organization,
     manager: order.createdByUser
       ? {
