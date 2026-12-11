@@ -107,3 +107,18 @@ test('a moved address invalidates old order keys and clears a point until confir
     .toMatchObject({ guid: 'new-location', legacyGuids: [], staleGuids: [stored.guid, 'old-comment'], latitude: null, longitude: null });
   expect(deliveryAddressOrderIdentity('old-comment').OR).toContainEqual({ legacyGuids: { has: 'old-comment' } });
 });
+
+test('unused historical WMS keys may not reselect a different physical address', async () => {
+  const owner = '3e5b48ae-c48f-4b00-bba4-a6651600bd1a:partner:адрес доставки 2';
+  const oldUnknown = owner + '|street 1|previous';
+  const oldKnown = owner + '|street 1|latest';
+  const newComment = owner + '|street 2|new';
+  tx.deliveryAddress.findMany.mockResolvedValueOnce([{ ...stored, guid: oldKnown }]);
+  await applyDeliveryAddressProjection(tx as any, 'cp', {
+    ...item.addresses[0], guid: newComment, previousGuid: oldKnown, legacyGuids: [oldUnknown], addressId,
+    version: 1797024400001, fullAddress: 'Street 2',
+  }, date);
+  expect(tx.deliveryAddress.update.mock.calls[0][0].data).toMatchObject({
+    guid: newComment, legacyGuids: [], staleGuids: [oldUnknown, oldKnown], sourceAddressVersion: 1797024400001n,
+  });
+});

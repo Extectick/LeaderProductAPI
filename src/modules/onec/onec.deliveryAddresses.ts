@@ -7,6 +7,16 @@ const idList = (values: Array<string | null | undefined>) => [...new Set(values.
 const asDate = (value?: Date | string | null) => value == null ? null : new Date(value);
 const staleGuidsContainPrimary = (row: DeliveryAddress, guid?: string) => !!guid && row.staleGuids.includes(guid);
 
+function previousLocationKeys(keys: string[], item: DeliveryAddressProjection) {
+  const primary = item.guid;
+  if (!primary || !/^[a-f\d-]{36}:(partner|counterparty):/i.test(primary)) return [];
+  const kindEndsAt = primary.indexOf('|');
+  const fullAddress = item.fullAddress.trim().toLowerCase().replace(/\s+/g, ' ');
+  const location = `${primary.slice(0, kindEndsAt + 1)}${fullAddress}|`;
+  if (kindEndsAt < 0 || !primary.startsWith(location)) return [];
+  return keys.filter(key => key !== primary && !key.startsWith(location));
+}
+
 export function deliveryAddressOrderIdentity(guid: string): Prisma.DeliveryAddressWhereInput {
   return { OR: [{ guid }, { id: guid }, { legacyGuids: { has: guid } }] };
 }
@@ -105,6 +115,7 @@ export async function applyDeliveryAddressProjection(
   );
   const staleGuids = idList([
     ...(existing?.staleGuids ?? []),
+    ...previousLocationKeys(incomingKeys, item),
     ...(locationChanged ? [existing?.guid, ...(existing?.legacyGuids ?? [])] : []),
   ]);
   const stale = new Set(staleGuids);

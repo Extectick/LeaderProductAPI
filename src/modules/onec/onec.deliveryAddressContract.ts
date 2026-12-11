@@ -18,7 +18,7 @@ const projection = z.object({
   version: sourceAddressVersionSchema.optional(),
   locationVersion: sourceAddressVersionSchema.optional(),
   previousGuid: legacyKeySchema.optional(),
-  legacyGuids: z.array(legacyKeySchema).max(32).optional(),
+  legacyGuids: z.array(legacyKeySchema).optional(),
   coordinateKey: z.string().trim().min(1).max(128).nullable().optional(),
   coordinateSource: z.string().trim().min(1).max(80).nullable().optional(),
   coordinatesUpdatedAt: coordinateDateSchema.nullable().optional(),

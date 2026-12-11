@@ -388,6 +388,7 @@ router.get('/delivery-addresses', authorizePermissions(['view_client_orders']), 
 
   try {
     const managed = await getManagedDeliveryAddressList(req.user!, parsed.data);
+    if (managed) res.setHeader('Cache-Control', 'private, no-store');
     const result = managed ?? await getClientOrdersDeliveryAddresses(parsed.data);
     return res.json(
       successResponse(

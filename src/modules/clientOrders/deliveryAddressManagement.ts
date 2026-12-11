@@ -340,6 +340,7 @@ async function storeMutation(body: Mutation, scope: ScopedUser) {
 }
 
 const publicFailureMessages: Record<string, string> = {
+  OPERATION_ID_REUSED: '1С уже обработала другой запрос с этим идентификатором. Повторите изменение адреса.',
   ADDRESS_COORDINATES_SHARED: 'У этого адреса уже сохранена другая точка в 1С. Проверьте местоположение и обратитесь к логисту.',
   ADDRESS_SHARED_OWNER: 'Этот адрес общий для нескольких контрагентов. Изменение доступно в 1С.',
   ADDRESS_IN_USE: 'Адрес используется в документах 1С. Проверьте открытые заказы и задания на перевозку.',
@@ -400,11 +401,14 @@ async function applyReceipt(operation: DeliveryAddressOperation, scope: ScopedUs
         if (!projected) throw new Error('Delivery address receipt has no projectable identity');
         if (!projected.isActive) deleted.push(projected.id);
         changes.push(itemKey('delivery-addresses', { guid: projected.guid, counterpartyGuid: owner.guid }));
+        if (request.target?.guid && request.target.guid !== projected.guid) {
+          changes.push(itemKey('delivery-addresses', { guid: request.target.guid, counterpartyGuid: owner.guid }));
+        }
         if (owner.id === scope.owner.id) {
           if (receipt.action === 'delete') result.removedAddressId = address.addressId;
           else {
             result.address = { ...deliveryAddressForOrders(projected, owner.guid, true), sharedAcrossCounterparties: owners.length > 1 };
-            if (receipt.action === 'update') result.locationChanged = request.target?.fullAddress !== projected.fullAddress;
+            if (receipt.action === 'update') result.locationChanged = request.target?.guid !== projected.guid;
           }
         }
       }
@@ -443,6 +447,11 @@ async function confirmOperation(operation: DeliveryAddressOperation, scope: Scop
   } catch (error) {
     if (!(error instanceof OnecLpAppHttpError)) return operationResult(operation);
     receipt = error.payload;
+    const conflictCode = z.object({ code: z.literal('OPERATION_ID_REUSED') }).safeParse(receipt);
+    if (error.upstreamStatus === 409 && conflictCode.success) {
+      receipt = { operationId: operation.id, counterpartyGuid: operation.counterpartyGuid,
+        action: operation.action, state: 'failed', code: conflictCode.data.code };
+    }
   }
   return applyReceipt(operation, scope, receipt);
 }

@@ -1385,6 +1385,7 @@ async function loadDeliveryAddressByGuid(tx: Tx, guid: string, counterpartyGuid:
 }
 
 async function captureOrderDeliveryAddress(tx: Tx, addressId?: string | null, previous?: unknown, submitting = false) {
+  if (!deliveryAddressManagementEnabled()) return undefined;
   if (!addressId) return Prisma.DbNull;
   const owner = await tx.deliveryAddress.findUnique({ where: { id: addressId }, select: { counterpartyId: true } });
   if (!owner) return Prisma.DbNull;
@@ -1939,12 +1940,12 @@ async function loadLiveReferenceWithCache<T>(
 }
 
 async function loadLiveDeliveryAddressForOrderMaterialization(guid: string, counterpartyGuid: string) {
-  const projected = await prisma.deliveryAddress.findFirst({
+  const projected = deliveryAddressManagementEnabled() ? await prisma.deliveryAddress.findFirst({
     where: {
       counterparty: { guid: counterpartyGuid },
       OR: [{ AND: [deliveryAddressOrderIdentity(guid), { sourceAddressId: { not: null } }] }, { staleGuids: { has: guid } }],
     },
-  });
+  }) : null;
   if (projected) {
     if (!projected.isActive || projected.staleGuids.includes(guid)) {
       throw new ClientOrdersError(409, ErrorCodes.REFERENCE_STALE, 'Адрес доставки изменён. Обновите список и выберите адрес заново.');
@@ -4076,8 +4077,12 @@ export async function getClientOrderSettings(userId: number) {
   });
 }
 
+function deliveryAddressManagementEnabled() {
+  return ['1', 'true'].includes(process.env.CLIENT_ORDERS_DELIVERY_ADDRESS_MANAGEMENT_ENABLED ?? '');
+}
+
 async function deliveryAddressCacheRevision() {
-  if (!['1', 'true'].includes(process.env.CLIENT_ORDERS_DELIVERY_ADDRESS_MANAGEMENT_ENABLED ?? '')) return undefined;
+  if (!deliveryAddressManagementEnabled()) return undefined;
   const state = await prisma.offlineDatasetState.findUnique({
     where: { scopeKey_entity: { scopeKey: 'client-orders', entity: 'delivery-addresses' } },
     select: { epoch: true, currentRevision: true },

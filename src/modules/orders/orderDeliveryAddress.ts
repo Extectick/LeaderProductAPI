@@ -23,6 +23,6 @@ export function currentOrderAddressMatches(
   snapshot: OrderDeliveryAddressSnapshot | null,
   current: { guid: string | null; isActive: boolean; fullAddress?: string; staleGuids?: string[] },
 ) {
-  return current.isActive && (!snapshot?.guid || !current.staleGuids?.includes(snapshot.guid))
+  return current.isActive !== false && (!snapshot?.guid || !current.staleGuids?.includes(snapshot.guid))
     && (!snapshot || !current.fullAddress || snapshot.fullAddress === current.fullAddress);
 }
