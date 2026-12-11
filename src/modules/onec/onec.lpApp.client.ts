@@ -133,6 +133,8 @@ function buildUrl(path: string, query?: OnecLpAppQuery) {
   }
 
   url.searchParams.set('apiKey', getApiKey());
+  // IIS/1C preserves '+' in address query values. Encode spaces as '%20'.
+  if (normalizedPath === 'delivery-addresses') url.search = url.search.replace(/\+/g, '%20');
 
   return url;
 }

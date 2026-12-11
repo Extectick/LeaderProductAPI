@@ -96,6 +96,18 @@ describe('onec.lpApp.client client-orders live routes', () => {
     expect((init.headers as Record<string, string>)['X-API-Key']).toBe('lp-app-key');
   });
 
+  it('uses percent-encoded spaces for legacy address keys and searches', async () => {
+    const guid = 'owner:partner:адрес доставки|улица Ленина 2А/1|+7';
+    const search = 'улица Ленина + 1';
+    await getOnecLpAppDeliveryAddresses({ guid, search });
+
+    const [url] = fetchMock.mock.calls[0] as [URL];
+    expect(url.search).toContain(`guid=${encodeURIComponent(guid)}`);
+    expect(url.search).toContain(`search=${encodeURIComponent(search)}`);
+    expect(url.searchParams.get('guid')).toBe(guid);
+    expect(url.searchParams.get('search')).toBe(search);
+  });
+
   it('encodes item guid for nomenclature details', async () => {
     await getOnecLpAppNomenclatureItem('guid with / slash', { warehouseGuid: 'warehouse-guid' });
 
