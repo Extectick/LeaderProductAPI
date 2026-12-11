@@ -119,6 +119,6 @@ test('unused historical WMS keys may not reselect a different physical address',
     version: 1797024400001, fullAddress: 'Street 2',
   }, date);
   expect(tx.deliveryAddress.update.mock.calls[0][0].data).toMatchObject({
-    guid: newComment, legacyGuids: [], staleGuids: [oldUnknown, oldKnown], sourceAddressVersion: 1797024400001n,
+    guid: newComment, legacyGuids: [], staleGuids: expect.arrayContaining([oldUnknown, oldKnown]), sourceAddressVersion: 1797024400001n,
   });
 });

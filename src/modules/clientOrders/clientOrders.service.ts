@@ -1017,6 +1017,13 @@ function mapDeliveryAddressSummary(
         deliveryComment?: string | null;
         kindName?: string | null;
         contactInfoKind?: string | null;
+        addressId?: string | null;
+        version?: number | null;
+        sourceAddressId?: string | null;
+        sourceAddressVersion?: bigint | null;
+        latitude?: number | null;
+        longitude?: number | null;
+        coordinatesUpdatedAt?: Date | null;
         isDefault?: boolean;
         isActive?: boolean;
       }
@@ -1034,6 +1041,11 @@ function mapDeliveryAddressSummary(
     deliveryComment: address.deliveryComment ?? address.comment ?? null,
     kindName: address.kindName ?? address.contactInfoKind ?? null,
     contactInfoKind: address.contactInfoKind ?? address.kindName ?? null,
+    addressId: address.addressId ?? address.sourceAddressId ?? null,
+    version: address.version ?? (address.sourceAddressVersion == null ? null : Number(address.sourceAddressVersion)),
+    latitude: address.latitude ?? null,
+    longitude: address.longitude ?? null,
+    coordinatesUpdatedAt: address.coordinatesUpdatedAt ?? null,
     isDefault: address.isDefault ?? false,
     isActive: address.isActive ?? true,
   };
@@ -4462,12 +4474,14 @@ async function getLocalClientOrderDefaults(userId: number, query: ClientOrderDef
         },
         defaultDeliveryAddress: {
           where: { isActive: true },
-          select: { guid: true, name: true, fullAddress: true, isDefault: true, isActive: true },
+          select: { guid: true, name: true, fullAddress: true, isDefault: true, isActive: true, comment: true, kindName: true,
+            sourceAddressId: true, sourceAddressVersion: true, latitude: true, longitude: true, coordinatesUpdatedAt: true },
         },
         addresses: {
           where: { isActive: true },
           orderBy: [{ isDefault: 'desc' }, { fullAddress: 'asc' }],
-          select: { guid: true, name: true, fullAddress: true, isDefault: true, isActive: true },
+          select: { guid: true, name: true, fullAddress: true, isDefault: true, isActive: true, comment: true, kindName: true,
+            sourceAddressId: true, sourceAddressVersion: true, latitude: true, longitude: true, coordinatesUpdatedAt: true },
         },
       },
     }),
@@ -4500,7 +4514,8 @@ async function getLocalClientOrderDefaults(userId: number, query: ClientOrderDef
         },
         deliveryAddress: {
           where: { isActive: true },
-          select: { guid: true, name: true, fullAddress: true, isDefault: true, isActive: true },
+          select: { guid: true, name: true, fullAddress: true, isDefault: true, isActive: true, comment: true, kindName: true,
+            sourceAddressId: true, sourceAddressVersion: true, latitude: true, longitude: true, coordinatesUpdatedAt: true },
         },
       },
     }),
