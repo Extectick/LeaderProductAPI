@@ -606,6 +606,11 @@ function buildReasonCodes(input: {
   return codes;
 }
 
+// The board is opt-in for each user, including administrators.
+function requiresIndividualGrant(serviceKey: string) {
+  return serviceKey === 'kanban';
+}
+
 export async function explainServiceAccessForUser(
   userId: number,
   lookup: { serviceId: number } | { serviceKey: string }
@@ -647,10 +652,11 @@ export async function explainServiceAccessForUser(
 
   if (!service) return null;
 
-  const baseVisible = service.isActive && service.defaultVisible;
-  const baseEnabled = service.isActive && service.defaultEnabled;
+  const individualGrant = requiresIndividualGrant(service.key);
+  const baseVisible = !individualGrant && service.isActive && service.defaultVisible;
+  const baseEnabled = !individualGrant && service.isActive && service.defaultEnabled;
 
-  if (ctx.isAdmin) {
+  if (ctx.isAdmin && !individualGrant) {
     return {
       service: {
         id: service.id,
@@ -727,17 +733,18 @@ export async function explainServiceAccessForUser(
   const decision = applyRuleFlags(
     baseVisible,
     baseEnabled,
-    userRules,
-    departmentRoleRules,
-    roleRules,
-    departmentRules
+    individualGrant && !service.isActive ? [] : userRules,
+    individualGrant ? [] : departmentRoleRules,
+    individualGrant ? [] : roleRules,
+    individualGrant ? [] : departmentRules
   );
+  const canUseServices = ctx.isEmployee || ctx.isAdmin;
   const reasonCodes = buildReasonCodes({
-    isEmployee: ctx.isEmployee,
+    isEmployee: canUseServices,
     isAdmin: false,
     serviceIsActive: service.isActive,
-    visible: ctx.isEmployee ? decision.visible : false,
-    enabled: ctx.isEmployee ? decision.enabled : false,
+    visible: canUseServices ? decision.visible : false,
+    enabled: canUseServices ? decision.enabled : false,
   });
 
   return {
@@ -756,13 +763,13 @@ export async function explainServiceAccessForUser(
       activeDepartmentId: ctx.activeDepartmentId,
       roleAssignments: ctx.roleAssignments,
       departmentAssignments: ctx.departmentAssignments,
-      isEmployee: ctx.isEmployee,
+      isEmployee: canUseServices,
       isAdmin: false,
     },
     access: {
-      visible: ctx.isEmployee ? decision.visible : false,
-      enabled: ctx.isEmployee ? decision.enabled : false,
-      isEmployee: ctx.isEmployee,
+      visible: canUseServices ? decision.visible : false,
+      enabled: canUseServices ? decision.enabled : false,
+      isEmployee: canUseServices,
       isAdmin: false,
       reasonCodes,
     },
@@ -839,23 +846,22 @@ export async function listServicesForUser(
     },
   });
 
-  if (ctx.isAdmin) {
-    return {
-      services: services.map((service) => ({
-        ...toServiceAccessView(service),
-        visible: true,
-        enabled: true,
-      })),
-      isEmployee: true,
-    };
-  }
-
-  if (!ctx.isEmployee) {
+  if (!ctx.isEmployee && !ctx.isAdmin) {
     return { services: [], isEmployee: false };
   }
 
   return {
     services: services.map((service) => {
+      if (requiresIndividualGrant(service.key)) {
+        const grant = service.userAccess[0];
+        const visible = grant?.visible === true;
+        return { ...toServiceAccessView(service), visible, enabled: visible && grant?.enabled === true };
+      }
+
+      if (ctx.isAdmin) {
+        return { ...toServiceAccessView(service), visible: true, enabled: true };
+      }
+
       const baseVisible = service.isActive && service.defaultVisible;
       const baseEnabled = service.isActive && service.defaultEnabled;
       const decision = applyRuleFlags(

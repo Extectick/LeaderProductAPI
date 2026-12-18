@@ -286,6 +286,7 @@ enum AuthProvider {
 }
 
 model User {
+  kanbanTasks KanbanTask[]
   adminAlertPreferences AdminAlertPreference[]
   adminAlertDeliveries AdminAlertDelivery[]
   onecConnections OnecConnection[]
