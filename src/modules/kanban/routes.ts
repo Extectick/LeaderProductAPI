@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { notifyKanbanChanged } from './socket';
 import { authenticateToken } from '../../middleware/auth';
 import { checkUserStatus } from '../../middleware/checkUserStatus';
 import { authorizeServiceAccess } from '../../middleware/serviceAccess';
@@ -76,6 +77,7 @@ kanbanRouter.post('/tasks', async (req, res) => {
   }
   const created = await prisma.kanbanTask.createMany({ data: parsed.data, skipDuplicates: true });
   const task = await prisma.kanbanTask.findUniqueOrThrow({ where: { requestId }, select: taskSelect });
+  if (created.count) notifyKanbanChanged();
   return res.status(created.count ? 201 : 200).json(successResponse(task));
 });
 
@@ -95,7 +97,8 @@ kanbanRouter.patch('/tasks/:id', async (req, res) => {
     data: { ...changes, assigneeId, revision: { increment: 1 } },
   });
   if (!task) {
-    return res.status(409).json(errorResponse('Задача изменилась. Обновите доску и повторите действие', ErrorCodes.CONFLICT));
+    return res.status(409).json(errorResponse('Задачу уже изменили. Откройте карточку снова', ErrorCodes.CONFLICT));
   }
+  notifyKanbanChanged();
   return res.json(successResponse(task));
 });

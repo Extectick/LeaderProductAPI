@@ -7,7 +7,7 @@ import express from 'express';
 import morgan from 'morgan';
 import cors from 'cors';
 import swaggerUi from 'swagger-ui-express';
-import { Server as SocketIOServer } from 'socket.io';
+import { Server as SocketIOServer, type Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import prisma from './prisma/client';
 import { startClientOrderSubmissionWorker, stopClientOrderSubmissionWorker } from './services/clientOrderSubmissionWorker';
@@ -32,6 +32,7 @@ import otaRouter from './routes/ota';
 import filesRouter from './routes/files';
 import servicesRouter from './routes/services';
 import { kanbanRouter } from './modules/kanban/routes';
+import { registerKanbanSocket } from './modules/kanban/socket';
 import stockBalancesRouter from './routes/stockBalances';
 import notificationsRouter from './routes/notifications';
 import homeRouter from './routes/home';
@@ -439,7 +440,7 @@ function applyPresenceFocus(
   syncFocusedPresence(userId, prevFocusedCount, nextFocusedCount);
 }
 
-io.use((socket, next) => {
+function authenticateSocket(socket: Socket, next: (error?: Error) => void) {
   const authToken =
     (typeof socket.handshake.auth?.token === 'string' && socket.handshake.auth.token) ||
     (typeof socket.handshake.headers.authorization === 'string' &&
@@ -452,7 +453,10 @@ io.use((socket, next) => {
   } catch {
     next(new Error('Unauthorized'));
   }
-});
+}
+
+io.use(authenticateSocket);
+registerKanbanSocket(io, authenticateSocket);
 
 io.on('connection', (socket) => {
   const userId = Number((socket.data as any)?.user?.userId);
