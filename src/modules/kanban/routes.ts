@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { authenticateToken, type AuthRequest } from '../../middleware/auth';
 import { checkUserStatus } from '../../middleware/checkUserStatus';
 import { authorizeServiceAccess } from '../../middleware/serviceAccess';
-import { changeFeedbackTicket, feedbackActor, FeedbackError, hideFeedbackFromKanban, listFeedbackBoard } from '../feedback/feedback.service';
+import { changeFeedbackTicket, feedbackActor, FeedbackError, deleteFeedbackFromKanban, listFeedbackBoard } from '../feedback/feedback.service';
 
 const ticketId = z.coerce.number().int().positive().max(2_147_483_647);
 const move = z.object({ status: z.nativeEnum(FeedbackStatus), updatedAt: z.iso.datetime() }).strict();
@@ -36,10 +36,18 @@ kanbanRouter.patch('/tickets/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
-kanbanRouter.delete('/tickets/:id', async (req, res) => {
+kanbanRouter.delete('/tickets/:id', (_req, res) => {
+  res.status(409).json({ code: 'KANBAN_UPDATE_REQUIRED', message: 'Обновите приложение, чтобы удалить обращение' });
+});
+
+const permanentDelete = z.object({
+  updatedAt: z.iso.datetime(), confirm: z.literal('DELETE_FEEDBACK'),
+}).strict();
+
+kanbanRouter.delete('/tickets/:id/permanent', async (req, res) => {
   const id = ticketId.parse(req.params.id);
-  const { updatedAt } = move.pick({ updatedAt: true }).parse(req.body);
-  await hideFeedbackFromKanban(await boardActor(req), id, new Date(updatedAt));
+  const { updatedAt } = permanentDelete.parse(req.body);
+  await deleteFeedbackFromKanban(await boardActor(req), id, new Date(updatedAt));
   res.json({ ok: true });
 });
 

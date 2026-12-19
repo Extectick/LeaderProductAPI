@@ -95,16 +95,17 @@ async function run() {
     await prisma.rolePermissions.create({ data: { roleId: developer.id, permissionId: permission.id } });
     await prisma.user.update({ where: { id: other.id }, data: { roleId: developer.id, currentProfileType: 'EMPLOYEE' } });
     const updated = await getTicket();
-    const hide = (account, updatedAt) => fetch(base + '/api/kanban/tickets/' + id, {
-      method: 'DELETE', headers: headers(account), body: JSON.stringify({ updatedAt }),
+    const endpoint = base + '/api/kanban/tickets/' + id;
+    const remove = (account, body, suffix = '/permanent') => fetch(endpoint + suffix, {
+      method: 'DELETE', headers: headers(account), body: JSON.stringify(body),
     });
-    assert.equal((await hide(other, updated.updatedAt)).status, 403);
-    assert.equal((await hide(specialist, initial.updatedAt)).status, 409);
-    const hidden = once(sockets[0], 'kanban:changed', { signal: AbortSignal.timeout(5000) });
-    assert.equal((await hide(specialist, updated.updatedAt)).status, 200);
-    await hidden;
-    assert.deepEqual((await (await view(specialist)).json()).tickets, []);
-    assert.equal((await feedbackDetail(author, id)).messages[0].text, 'Исходное сообщение');
+    const confirmation = { updatedAt: updated.updatedAt, confirm: 'DELETE_FEEDBACK' };
+    assert.equal((await remove(specialist, { updatedAt: updated.updatedAt }, '')).status, 409);
+    assert.equal((await remove(specialist, { updatedAt: updated.updatedAt })).status, 400);
+    assert.equal((await remove(owner, confirmation)).status, 403);
+    assert.equal((await remove(other, confirmation)).status, 403);
+    assert.equal((await remove(specialist, { ...confirmation, updatedAt: initial.updatedAt })).status, 409);
+    assert.equal((await (await view(other)).json()).tickets[0].canDelete, false);
     await sendFeedbackMessage(author, id, { clientMessageId: 'followup-message', text: 'Новое сообщение', attachmentIds: [] });
     assert.equal((await getTicket()).status, 'IN_PROGRESS');
     await prisma.user.update({ where: { id: other.id }, data: { roleId: adminRole.id } });
@@ -128,6 +129,30 @@ async function run() {
   assert.equal(detail.messages.length, 6);
   assert.equal(await prisma.feedbackEvent.count({ where: { ticketId: id } }), 6);
   assert.equal(await prisma.kanbanTask.count(), 0);
+  const attachment = await prisma.feedbackAttachment.create({ data: {
+    ownerId: owner.id, messageId: detail.messages[0].id, mimeType: 'image/png', size: 1, bytes: new Uint8Array([1]),
+  } });
+  await prisma.feedbackRead.create({ data: { userId: specialist.id, ticketId: id, lastMessageId: detail.messages[0].id } });
+  await prisma.user.update({ where: { id: other.id }, data: { roleId: (await prisma.role.findUnique({ where: { name: 'developer' } })).id, currentProfileType: 'EMPLOYEE' } });
+  assert.equal((await (await view(other)).json()).tickets[0].canDelete, true);
+  const liveSockets = [connect(specialist), connect(other)];
+  try {
+    await Promise.all(liveSockets.map(socket => once(socket, 'connect', { signal: AbortSignal.timeout(5000) })));
+    const deleted = Promise.all(liveSockets.map(socket => once(socket, 'kanban:changed', { signal: AbortSignal.timeout(5000) })));
+    const removal = await fetch(base + '/api/kanban/tickets/' + id + '/permanent', {
+      method: 'DELETE', headers: headers(other), body: JSON.stringify({ updatedAt: detail.ticket.updatedAt, confirm: 'DELETE_FEEDBACK' }),
+    });
+    assert.equal(removal.status, 200, await removal.text());
+    await deleted;
+    assert.deepEqual((await (await view(specialist)).json()).tickets, []);
+    await assert.rejects(feedbackDetail(author, id), { status: 404 });
+    assert.equal(await prisma.feedbackMessage.count({ where: { ticketId: id } }), 0);
+    assert.equal(await prisma.feedbackEvent.count({ where: { ticketId: id } }), 0);
+    assert.equal(await prisma.feedbackRead.count({ where: { ticketId: id } }), 0);
+    assert.equal(await prisma.feedbackAttachment.count({ where: { id: attachment.id } }), 0);
+  } finally {
+    for (const socket of liveSockets) socket.disconnect();
+  }
   console.log('Feedback board integration passed');
 }
 
