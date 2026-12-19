@@ -286,6 +286,14 @@ enum AuthProvider {
 }
 
 model User {
+  kanbanTasks KanbanTask[]
+  feedbackOwnedTickets FeedbackTicket[] @relation("FeedbackOwner")
+  feedbackAssignedTickets FeedbackTicket[] @relation("FeedbackAssignee")
+  feedbackMessages FeedbackMessage[]
+  feedbackAttachments FeedbackAttachment[]
+  feedbackEvents FeedbackEvent[]
+  feedbackReads FeedbackRead[]
+  feedbackEventRecipients FeedbackNotification[]
   adminAlertPreferences AdminAlertPreference[]
   adminAlertDeliveries AdminAlertDelivery[]
   onecConnections OnecConnection[]

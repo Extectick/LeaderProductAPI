@@ -7,7 +7,7 @@ import express from 'express';
 import morgan from 'morgan';
 import cors from 'cors';
 import swaggerUi from 'swagger-ui-express';
-import { Server as SocketIOServer } from 'socket.io';
+import { Server as SocketIOServer, type Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import prisma from './prisma/client';
 import { startClientOrderSubmissionWorker, stopClientOrderSubmissionWorker } from './services/clientOrderSubmissionWorker';
@@ -21,6 +21,8 @@ import { orderShareManagerRouter, publicOrderRouter } from './modules/orderShare
 import qrRouter from './routes/qr';
 import passwordResetRouter from './routes/passwordReset';
 import appealsRouter from './routes/appeals';
+import feedbackRouter from './modules/feedback/feedback.routes';
+import { feedbackRoom, isFeedbackRoom, startFeedbackDelivery } from './modules/feedback/feedback.delivery';
 import helpRouter from './modules/help/help.routes';
 import { registerHelpSocket, startHelpDelivery, isHelpRoom } from './modules/help/help.socket';
 import departmentsRouter from './routes/departments';
@@ -31,6 +33,8 @@ import updatesRouter from './routes/updates';
 import otaRouter from './routes/ota';
 import filesRouter from './routes/files';
 import servicesRouter from './routes/services';
+import { kanbanRouter } from './modules/kanban/routes';
+import { registerKanbanSocket } from './modules/kanban/socket';
 import stockBalancesRouter from './routes/stockBalances';
 import notificationsRouter from './routes/notifications';
 import homeRouter from './routes/home';
@@ -207,6 +211,7 @@ app.use('/password-reset', passwordResetRouter);
 app.use('/tracking', trackingV2Router);
 app.use('/tracking', trackingRouter);
 app.use('/services', servicesRouter);
+app.use('/api/kanban', kanbanRouter);
 app.use('/stock-balances', stockBalancesRouter);
 app.use('/home', homeRouter);
 app.use('/updates', updatesRouter);
@@ -215,6 +220,7 @@ app.use('/update-files', filesRouter);
 app.use('/files', filesRouter);
 app.use('/notifications', notificationsRouter);
 app.use('/help', helpRouter);
+app.use('/feedback', feedbackRouter);
 app.use('/knowledge', knowledgeRouter);
 app.use('/api/1c/lp-app', onecLpAppRouter);
 app.use('/api/1c', onecRouter);
@@ -437,7 +443,7 @@ function applyPresenceFocus(
   syncFocusedPresence(userId, prevFocusedCount, nextFocusedCount);
 }
 
-io.use((socket, next) => {
+function authenticateSocket(socket: Socket, next: (error?: Error) => void) {
   const authToken =
     (typeof socket.handshake.auth?.token === 'string' && socket.handshake.auth.token) ||
     (typeof socket.handshake.headers.authorization === 'string' &&
@@ -450,7 +456,10 @@ io.use((socket, next) => {
   } catch {
     next(new Error('Unauthorized'));
   }
-});
+}
+
+io.use(authenticateSocket);
+registerKanbanSocket(io, authenticateSocket);
 
 io.on('connection', (socket) => {
   const userId = Number((socket.data as any)?.user?.userId);
@@ -463,7 +472,10 @@ io.on('connection', (socket) => {
   }
 
   registerHelpSocket(io, socket);
-  socket.on('join', (room: string) => { if (typeof room === 'string' && room && !isHelpRoom(room)) socket.join(room); });
+  if (process.env.FEEDBACK_ENABLED === 'true' && Number.isSafeInteger(userId) && userId > 0) {
+    void socket.join(feedbackRoom(userId));
+  }
+  socket.on('join', (room: string) => { if (typeof room === 'string' && room && !isHelpRoom(room) && !isFeedbackRoom(room)) socket.join(room); });
   socket.on('leave', (room: string) => { if (room) socket.leave(room); });
   socket.on('presence:focus', (payload: unknown) => {
     if (!Number.isFinite(userId) || userId <= 0) return;
@@ -494,6 +506,7 @@ io.on('connection', (socket) => {
 
 // ---- Start ----
 if (ENV !== 'test') {
+  startFeedbackDelivery(io);
   void startHelpDelivery(io).catch(error => console.error('[help] delivery startup failed', { code: error?.code }));
   (async () => {
     // 1) Подключаемся к Redis один раз, терпеливо ждём до 15с, но не падаем, если недоступен
