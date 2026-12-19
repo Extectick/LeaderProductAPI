@@ -6,45 +6,51 @@ import {
 import { notifyKanbanChanged } from './socket';
 
 type Action = 'delete' | 'complete';
-type Pending = { requestId: string; ticketId: number; actorId: number; action: Action; version: Date; outcome: string | null; remainingMs: number };
+type Mode = 'untilNextAction';
+type Pending = { requestId: string; ticketId: number; actorId: number; action: Action; version: Date; outcome: string | null; remainingMs: number | null; mode: Mode | null };
 
 const unavailable = () => new FeedbackError(409, 'KANBAN_ACTION_CONFLICT', 'Действие уже завершено или обращение изменилось');
 const forbidden = () => new FeedbackError(403, 'FEEDBACK_FORBIDDEN', 'Нет доступа к действию');
-const remaining = 'LEAST(10000, GREATEST(0, CEIL(EXTRACT(EPOCH FROM ("executeAt" - clock_timestamp())) * 1000)))::integer';
+// Infinite execution time marks actions that require explicit confirmation.
+const indefinite = `"executeAt" = 'infinity'::timestamp`;
+const remaining = `CASE WHEN ${indefinite} THEN NULL ELSE LEAST(10000, GREATEST(0, CEIL(EXTRACT(EPOCH FROM ("executeAt" - clock_timestamp())) * 1000)))::integer END`;
+const timing = `${remaining} AS "remainingMs", CASE WHEN ${indefinite} THEN 'untilNextAction' END AS "mode"`;
 
-export async function listKanbanPending(actorId: number) {
-  return prisma.$queryRawUnsafe<Pick<Pending, 'requestId' | 'ticketId' | 'action' | 'remainingMs'>[]>(
-    `SELECT "requestId", "ticketId", "action", ${remaining} AS "remainingMs" FROM "KanbanPendingAction"
-    WHERE "actorId" = $1 AND "outcome" IS NULL
+export async function listKanbanPending(actorId: number, includeIndefinite = false) {
+  return prisma.$queryRawUnsafe<Pick<Pending, 'requestId' | 'ticketId' | 'action' | 'remainingMs' | 'mode'>[]>(
+    `SELECT "requestId", "ticketId", "action", ${timing} FROM "KanbanPendingAction"
+    WHERE "actorId" = $1 AND "outcome" IS NULL AND ($2 OR NOT (${indefinite}))
     AND EXISTS (SELECT 1 FROM "FeedbackTicket" t WHERE t.id = "ticketId" AND t."updatedAt" = "version")
-    ORDER BY "executeAt"`, actorId,
+    ORDER BY "executeAt", "requestId"`, actorId, includeIndefinite,
   );
 }
 
 export async function scheduleKanbanAction(actor: Awaited<ReturnType<typeof feedbackActor>>, ticketId: number, input: {
-  requestId: string; action: Action; updatedAt: Date;
+  requestId: string; action: Action; updatedAt: Date; mode?: Mode;
 }) {
   const result = await transaction(181936, ticketId, async db => {
     const [prior] = await db.$queryRawUnsafe<Pending[]>(
-      `SELECT *, ${remaining} AS "remainingMs" FROM "KanbanPendingAction" WHERE "requestId" = $1::uuid`, input.requestId,
+      `SELECT "requestId", "ticketId", "actorId", "action", "version", "outcome", ${timing} FROM "KanbanPendingAction" WHERE "requestId" = $1::uuid`, input.requestId,
     );
     if (prior) {
       if (prior.actorId !== actor.userId || prior.ticketId !== ticketId || prior.action !== input.action ||
-          prior.version.getTime() !== input.updatedAt.getTime() || prior.outcome) throw unavailable();
-      return { requestId: prior.requestId, remainingMs: prior.remainingMs };
+          prior.mode !== (input.mode ?? null) || prior.version.getTime() !== input.updatedAt.getTime() || prior.outcome) throw unavailable();
+      return { requestId: prior.requestId, remainingMs: prior.remainingMs, mode: prior.mode };
     }
     const ticket = await visibleTicket(db, actor, ticketId);
     if (!canChangeBoardTicket(actor, ticket)) throw forbidden();
     if (ticket.updatedAt.getTime() !== input.updatedAt.getTime() ||
         (input.action === 'complete' && ticket.status === 'CLOSED')) throw unavailable();
     const [active] = await db.$queryRaw<{ requestId: string }[]>`
-      SELECT "requestId" FROM "KanbanPendingAction" WHERE "ticketId" = ${ticketId} AND "outcome" IS NULL LIMIT 1`;
+      SELECT "requestId" FROM "KanbanPendingAction" WHERE "ticketId" = ${ticketId} AND "outcome" IS NULL
+      AND ("executeAt" <> 'infinity'::timestamp OR "actorId" = ${actor.userId})
+      AND "version" = ${ticket.updatedAt} LIMIT 1`;
     if (active) throw unavailable();
-    const [created] = await db.$queryRawUnsafe<{ requestId: string; remainingMs: number }[]>(
+    const [created] = await db.$queryRawUnsafe<Pick<Pending, 'requestId' | 'remainingMs' | 'mode'>[]>(
       `INSERT INTO "KanbanPendingAction" ("requestId", "ticketId", "actorId", "action", "version", "executeAt")
-       VALUES ($1::uuid, $2, $3, $4, $5, clock_timestamp() + interval '10 seconds')
-       ON CONFLICT ("requestId") DO NOTHING RETURNING "requestId", ${remaining} AS "remainingMs"`,
-      input.requestId, ticketId, actor.userId, input.action, input.updatedAt,
+       VALUES ($1::uuid, $2, $3, $4, $5, CASE WHEN $6 THEN 'infinity'::timestamp ELSE clock_timestamp() + interval '10 seconds' END)
+       ON CONFLICT ("requestId") DO NOTHING RETURNING "requestId", ${timing}`,
+      input.requestId, ticketId, actor.userId, input.action, input.updatedAt, input.mode !== undefined,
     );
     if (!created) throw unavailable();
     return created;
@@ -68,29 +74,42 @@ export async function processPendingKanbanActions() {
     WHERE "outcome" IS NULL AND ("executeAt" <= clock_timestamp() OR NOT EXISTS (
       SELECT 1 FROM "FeedbackTicket" t WHERE t.id = "ticketId" AND t."updatedAt" = "version"
     )) ORDER BY "executeAt" LIMIT 25`;
-  for (const item of due) {
-    await transaction(181936, item.ticketId, async db => {
-      const [row] = await db.$queryRaw<(Pending & { due: boolean })[]>`
-        SELECT *, "executeAt" <= clock_timestamp() AS due FROM "KanbanPendingAction" WHERE "requestId" = ${item.requestId}::uuid AND "outcome" IS NULL FOR UPDATE`;
-      if (!row) return;
-      const ticket = await db.feedbackTicket.findUnique({ where: { id: row.ticketId } });
-      const current = ticket && ticket.updatedAt.getTime() === row.version.getTime();
-      if (current && !row.due) return;
-      const access = await resolveServiceAccessForUser(item.actorId, 'kanban');
-      const actor = access?.visible && access.enabled ? await feedbackActor(item.actorId).catch(error => {
-        if (error instanceof FeedbackError) return null;
-        throw error;
-      }) : null;
-      const allowed = actor && current && canChangeBoardTicket(actor, ticket)
-        && (row.action !== 'complete' || ticket.status !== 'CLOSED');
-      if (allowed) {
-        if (row.action === 'delete') await db.feedbackTicket.delete({ where: { id: row.ticketId } });
-        else await applyFeedbackChange(db, actor, row.ticketId, { type: 'board', status: 'CLOSED', updatedAt: row.version });
-      }
-      await db.$executeRaw`UPDATE "KanbanPendingAction" SET "outcome" = ${allowed ? 'applied' : 'cancelled'}
-        WHERE "requestId" = ${row.requestId}::uuid`;
-    });
-  }
+  for (const item of due) await settleKanbanAction(item);
+}
+
+export async function commitKanbanAction(actorId: number, requestId: string) {
+  const [item] = await prisma.$queryRaw<Pick<Pending, 'ticketId' | 'actorId' | 'requestId'>[]>`
+    SELECT "ticketId", "actorId", "requestId" FROM "KanbanPendingAction"
+    WHERE "requestId" = ${requestId}::uuid AND "actorId" = ${actorId}
+      AND "executeAt" = 'infinity'::timestamp`;
+  if (!item || await settleKanbanAction(item, true) !== 'applied') throw unavailable();
+}
+
+async function settleKanbanAction(item: Pick<Pending, 'ticketId' | 'actorId' | 'requestId'>, explicit = false) {
+  return transaction(181936, item.ticketId, async db => {
+    const [row] = await db.$queryRaw<(Pick<Pending, 'action' | 'version' | 'outcome'> & { due: boolean })[]>`
+      SELECT "action", "version", "outcome", "executeAt" <= clock_timestamp() AS due
+      FROM "KanbanPendingAction" WHERE "requestId" = ${item.requestId}::uuid FOR UPDATE`;
+    if (!row || row.outcome) return row?.outcome;
+    const ticket = await db.feedbackTicket.findUnique({ where: { id: item.ticketId } });
+    const current = ticket && ticket.updatedAt.getTime() === row.version.getTime();
+    if (current && !row.due && !explicit) return;
+    const access = current && await resolveServiceAccessForUser(item.actorId, 'kanban');
+    const actor = access && access.visible && access.enabled ? await feedbackActor(item.actorId).catch(error => {
+      if (error instanceof FeedbackError) return null;
+      throw error;
+    }) : null;
+    const allowed = actor && current && canChangeBoardTicket(actor, ticket)
+      && (row.action !== 'complete' || ticket.status !== 'CLOSED');
+    if (allowed) {
+      if (row.action === 'delete') await db.feedbackTicket.delete({ where: { id: item.ticketId } });
+      else await applyFeedbackChange(db, actor, item.ticketId, { type: 'board', status: 'CLOSED', updatedAt: row.version });
+    }
+    const outcome = allowed ? 'applied' : 'cancelled';
+    await db.$executeRaw`UPDATE "KanbanPendingAction" SET "outcome" = ${outcome}
+      WHERE "requestId" = ${item.requestId}::uuid`;
+    return outcome;
+  });
 }
 
 let timer: NodeJS.Timeout | undefined;

@@ -144,7 +144,7 @@ export async function sendFeedbackMessage(actor: Actor, id: number, input: Messa
 type Action = { type: 'board'; status: FeedbackStatus; updatedAt: Date } | { type: 'claim' | 'reopen' } | { type: 'status'; status: Exclude<FeedbackStatus, 'OPEN'> };
 
 export async function changeFeedbackTicket(actor: Actor, id: number, action: Action) {
-  await transaction(181936, id, db => applyFeedbackChange(db, actor, id, action));
+  return transaction(181936, id, db => applyFeedbackChange(db, actor, id, action));
 }
 
 export async function applyFeedbackChange(db: Tx, actor: Actor, id: number, action: Action) {
@@ -169,7 +169,7 @@ export async function applyFeedbackChange(db: Tx, actor: Actor, id: number, acti
       throw conflict('Обращение уже изменилось. Попробуйте ещё раз');
     }
     if (!canChangeBoardTicket(actor, ticket)) throw forbidden();
-    if (action.status === ticket.status) return;
+    if (action.status === ticket.status) return { updatedAt: ticket.updatedAt, previousStatus: ticket.status };
     status = action.status;
     const reopenStatus = assigneeId === null ? 'OPEN' : 'IN_PROGRESS';
     if (ticket.status === 'CLOSED' && status !== reopenStatus) throw conflict('Недопустимый статус при открытии обращения');
@@ -194,6 +194,7 @@ export async function applyFeedbackChange(db: Tx, actor: Actor, id: number, acti
     : event === 'REOPENED' && action.type !== 'board' ? 'Обращение открыто повторно' : `Статус: ${statusLabels[status]}`;
   const message = await insertTimeline(db, id, actor, text);
   await emit(db, updated, actor, event, message.id);
+  return { updatedAt: updated.updatedAt, previousStatus: ticket.status };
 }
 
 const nameSelect = { firstName: true, lastName: true } as const;
