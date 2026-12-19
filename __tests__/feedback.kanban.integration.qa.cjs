@@ -67,7 +67,7 @@ async function run() {
   assert.equal(initial.ownerName, 'Автор');
   assert.equal(initial.unreadCount, 1);
   const move = (actor, status, updatedAt) => changeFeedbackTicket(actor, id, { type: 'board', status, updatedAt });
-  await assert.rejects(move(author, 'IN_PROGRESS', initial.updatedAt), { status: 403 });
+  await assert.rejects(move({ ...author, canManage: false }, 'IN_PROGRESS', initial.updatedAt), { status: 403 });
   http.listen(0, '127.0.0.1');
   await once(http, 'listening');
   const base = 'http://127.0.0.1:' + http.address().port;
@@ -272,6 +272,55 @@ async function run() {
   } finally {
     for (const socket of liveSockets) socket.disconnect();
   }
+  await grant(owner.id);
+  const ownedId = await createFeedbackTicket(author, {
+    category: 'SUGGESTION', subject: 'Собственное обращение', text: 'Описание',
+    clientTicketId: 'owner-ticket', clientMessageId: 'owner-message', attachmentIds: [],
+  });
+  const ownedEndpoint = base + '/api/kanban/tickets/' + ownedId;
+  const own = async () => (await feedbackDetail(author, ownedId)).ticket;
+  const dragOwn = (status, updatedAt) => fetch(ownedEndpoint, {
+    method: 'PATCH', headers: headers(owner), body: JSON.stringify({ status, updatedAt }),
+  });
+  const moveOwn = async status => assert.equal((await dragOwn(status, (await own()).updatedAt)).status, 200);
+  await changeFeedbackTicket(assignee, ownedId, { type: 'claim' });
+  const foreignAssignment = await own();
+  await moveOwn('CLOSED');
+  assert.equal((await own()).assigneeId, specialist.id);
+  assert.equal((await dragOwn('PLANNED', foreignAssignment.updatedAt)).status, 409);
+  await moveOwn('PLANNED');
+  assert.equal((await own()).assigneeId, specialist.id);
+  await moveOwn('OPEN');
+  await moveOwn('PLANNED');
+  assert.equal((await own()).assigneeId, owner.id);
+  await changeFeedbackTicket(author, ownedId, { type: 'status', status: 'NEEDS_INFO' });
+  await sendFeedbackMessage(author, ownedId, { clientMessageId: 'owner-follow-up', text: 'Уточнение', attachmentIds: [] });
+  assert.equal((await own()).status, 'IN_PROGRESS');
+  const scheduleClose = async () => {
+    const response = await fetch(ownedEndpoint + '/pending', {
+      method: 'POST', headers: headers(owner),
+      body: JSON.stringify({ action: 'complete', mode: 'untilNextAction', updatedAt: (await own()).updatedAt, requestId: randomUUID() }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()).requestId;
+  };
+  const settle = (id, action) => fetch(base + '/api/kanban/pending/' + id + '/' + action, {
+    method: 'POST', headers: headers(owner), body: '{}',
+  });
+  const undoneClose = await scheduleClose();
+  assert.equal((await settle(undoneClose, 'undo')).status, 200);
+  assert.equal((await own()).status, 'IN_PROGRESS');
+  const committedClose = await scheduleClose();
+  assert.equal((await settle(committedClose, 'commit')).status, 200);
+  assert.equal((await own()).status, 'CLOSED');
+  assert.equal((await own()).assigneeId, owner.id);
+  await moveOwn('NEEDS_INFO');
+  await moveOwn('OPEN');
+  assert.equal((await own()).assigneeId, null);
+  await moveOwn('CLOSED');
+  assert.equal((await own()).assigneeId, null);
+  await moveOwn('IN_PROGRESS');
+  assert.equal((await own()).assigneeId, owner.id);
   console.log('Feedback board integration passed');
 }
 
