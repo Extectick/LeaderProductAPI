@@ -7,7 +7,7 @@ import { authorizedUsers } from './feedback.permissions';
 import { notifyKanbanChanged } from '../kanban/socket';
 
 type Tx = Prisma.TransactionClient;
-type Actor = { userId: number; canManage: boolean; isAdmin: boolean };
+type Actor = { userId: number; canManage: boolean };
 type MessageInput = { clientMessageId: string; text: string; attachmentIds: string[] };
 type CreateInput = MessageInput & {
   clientTicketId: string;
@@ -33,7 +33,7 @@ export async function feedbackActor(userId: number): Promise<Actor> {
   if (!actor) throw forbidden();
   const access = await explainServiceAccessForUser(userId, { serviceKey: "feedback" });
   if (!access?.access.visible || !access.access.enabled) throw forbidden();
-  return { ...actor, isAdmin: access.context.isAdmin };
+  return actor;
 }
 
 export function canReadFeedbackTicket(actor: Actor, ticket: Pick<FeedbackTicket, 'ownerId'>) {
@@ -165,7 +165,7 @@ export async function changeFeedbackTicket(actor: Actor, id: number, action: Act
       if (ticket.updatedAt.getTime() !== action.updatedAt.getTime()) {
         throw conflict('Обращение уже изменилось. Попробуйте ещё раз');
       }
-      if (!actor.canManage) throw forbidden();
+      if (!canChangeBoardTicket(actor, ticket)) throw forbidden();
       if (action.status === ticket.status) return;
       status = action.status;
       const reopenStatus = assigneeId === null ? 'OPEN' : 'IN_PROGRESS';
@@ -173,7 +173,6 @@ export async function changeFeedbackTicket(actor: Actor, id: number, action: Act
       if (ticket.ownerId === actor.userId) {
         if (ticket.status !== 'CLOSED' && status !== 'CLOSED') throw forbidden();
       } else {
-        if (assigneeId !== null) requireAssigned(actor, ticket);
         assigneeId = status === 'OPEN' ? null : actor.userId;
       }
       event = ticket.status === 'CLOSED' ? 'REOPENED'
@@ -256,19 +255,18 @@ async function ticketDtos(actor: Actor, tickets: ListedTicket[]) {
   });
 }
 
-export async function hideFeedbackFromKanban(actor: Actor, id: number, updatedAt: Date) {
-  if (!actor.canManage || !actor.isAdmin) throw forbidden();
+function canChangeBoardTicket(actor: Actor, ticket: Pick<FeedbackTicket, 'ownerId' | 'assigneeId'>) {
+  return actor.canManage && (ticket.ownerId === actor.userId || ticket.assigneeId === null || ticket.assigneeId === actor.userId);
+}
+
+export async function deleteFeedbackFromKanban(actor: Actor, id: number, updatedAt: Date) {
   await transaction(181936, id, async db => {
     const ticket = await visibleTicket(db, actor, id);
+    if (!canChangeBoardTicket(actor, ticket)) throw forbidden();
     if (ticket.updatedAt.getTime() !== updatedAt.getTime()) {
       throw conflict('Обращение уже изменилось. Попробуйте ещё раз');
     }
-    await db.$executeRaw`
-      INSERT INTO "KanbanHiddenTicket" ("ticketId", "ticketUpdatedAt", "hiddenById")
-      VALUES (${id}, ${ticket.updatedAt}, ${actor.userId})
-      ON CONFLICT ("ticketId") DO UPDATE SET "ticketUpdatedAt" = EXCLUDED."ticketUpdatedAt",
-        "hiddenById" = EXCLUDED."hiddenById", "hiddenAt" = NOW()
-    `;
+    await db.feedbackTicket.delete({ where: { id } });
   });
 }
 
@@ -290,7 +288,7 @@ export async function listFeedbackBoard(actor: Actor) {
   const counts = await unreadByTicket(actor.userId, visible.map(ticket => ticket.id));
   return visible.map(({ owner, assignee, ...ticket }) => ({
     ...ticket, ownerName: displayName(owner), assigneeName: assignee ? displayName(assignee) : null,
-    unreadCount: counts.get(ticket.id) ?? 0, canDelete: actor.isAdmin,
+    unreadCount: counts.get(ticket.id) ?? 0, canDelete: canChangeBoardTicket(actor, ticket),
   }));
 }
 
