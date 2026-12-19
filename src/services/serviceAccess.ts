@@ -1,5 +1,6 @@
 import { ProfileType } from '@prisma/client';
 import prisma from '../prisma/client';
+import { authorizedUsers } from '../modules/feedback/feedback.permissions';
 
 type RoleAssignment = {
   roleId: number;
@@ -611,6 +612,14 @@ function requiresIndividualGrant(serviceKey: string) {
   return serviceKey === 'kanban';
 }
 
+async function canManageFeedback(userId: number) {
+  if (process.env.FEEDBACK_ENABLED !== 'true') return false;
+  const [actor] = await authorizedUsers(prisma, userId, true);
+  if (!actor) return false;
+  const feedback = await explainServiceAccessForUser(userId, { serviceKey: 'feedback' });
+  return feedback?.access.visible === true && feedback.access.enabled;
+}
+
 export async function explainServiceAccessForUser(
   userId: number,
   lookup: { serviceId: number } | { serviceKey: string }
@@ -738,7 +747,7 @@ export async function explainServiceAccessForUser(
     individualGrant ? [] : roleRules,
     individualGrant ? [] : departmentRules
   );
-  const canUseServices = ctx.isEmployee || ctx.isAdmin;
+  const canUseServices = (ctx.isEmployee || ctx.isAdmin) && (!individualGrant || await canManageFeedback(userId));
   const reasonCodes = buildReasonCodes({
     isEmployee: canUseServices,
     isAdmin: false,
@@ -818,7 +827,7 @@ export async function listServicesForUser(
 ): Promise<{ services: ServiceAccessView[]; isEmployee: boolean }> {
   const ctx = await resolveUserAccessContext(userId);
   const services = await prisma.service.findMany({
-    where: { isActive: true },
+    where: { isActive: true, key: process.env.FEEDBACK_ENABLED === 'true' ? undefined : { not: 'feedback' } },
     orderBy: { id: 'asc' },
     include: {
       userAccess: { where: { userId }, select: { id: true, userId: true, visible: true, enabled: true } },
@@ -850,11 +859,13 @@ export async function listServicesForUser(
     return { services: [], isEmployee: false };
   }
 
+  const kanbanGrant = services.some(service => requiresIndividualGrant(service.key) && service.userAccess[0]?.visible === true);
+  const canUseKanban = kanbanGrant && await canManageFeedback(userId);
   return {
     services: services.map((service) => {
       if (requiresIndividualGrant(service.key)) {
         const grant = service.userAccess[0];
-        const visible = grant?.visible === true;
+        const visible = canUseKanban && service.isActive && grant?.visible === true;
         return { ...toServiceAccessView(service), visible, enabled: visible && grant?.enabled === true };
       }
 

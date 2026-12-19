@@ -1,12 +1,9 @@
 import type { Namespace, Server, Socket } from 'socket.io';
-import prisma from '../../prisma/client';
 import { resolveServiceAccessForUser } from '../../services/serviceAccess';
 
 let namespace: Namespace | undefined;
 
 async function canReadBoard(userId: number) {
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { profileStatus: true, deletedAt: true } });
-  if (!user || user.deletedAt || user.profileStatus === 'BLOCKED') return false;
   const access = await resolveServiceAccessForUser(userId, 'kanban');
   return !!(access?.isEmployee && access.visible && access.enabled);
 }
@@ -32,7 +29,7 @@ export function registerKanbanSocket(io: Server, authenticate: (socket: Socket, 
   });
 }
 
-/** The socket invalidates the board. Task and profile data stay behind the authenticated HTTP endpoint. */
+/** The socket invalidates the board. Ticket and profile data stay behind the authenticated HTTP endpoint. */
 export function notifyKanbanChanged() {
   if (!namespace) return;
   const sessions = new Map<number, Socket[]>();
