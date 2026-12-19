@@ -141,10 +141,11 @@ async function run() {
   const liveSockets = [connect(specialist), connect(other)];
   try {
     await Promise.all(liveSockets.map(socket => once(socket, 'connect', { signal: AbortSignal.timeout(5000) })));
+    let baselineVersion = detail.ticket.updatedAt;
     const queue = (account, action, fields = {}) => fetch(base + '/api/kanban/tickets/' + id + '/pending', {
       method: 'POST', headers: headers(account),
       body: JSON.stringify({
-        action, updatedAt: detail.ticket.updatedAt, requestId: randomUUID(),
+        action, updatedAt: baselineVersion, requestId: randomUUID(),
         ...(action === 'delete' ? { confirm: 'DELETE_FEEDBACK' } : {}), ...fields,
       }),
     });
@@ -163,6 +164,61 @@ async function run() {
     assert.equal((await queue(other, 'delete', { confirm: null })).status, 400);
     assert.equal((await queue(other, 'complete', { updatedAt: initial.updatedAt })).status, 409);
 
+    const historyMode = { mode: 'untilNextAction' };
+    const history = () => fetch(base + '/api/kanban/board?mode=untilNextAction', { headers: headers(other) })
+      .then(response => response.json());
+    const commit = (account, requestId) => fetch(base + '/api/kanban/pending/' + requestId + '/commit', {
+      method: 'POST', headers: headers(account), body: '{}',
+    });
+    async function defer(action, fields = {}) {
+      const response = await queue(other, action, { ...historyMode, ...fields });
+      const body = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(body));
+      assert.equal(body.ok, true);
+      assert.equal(body.mode, historyMode.mode);
+      assert.equal(body.remainingMs, null);
+      return body;
+    }
+    assert.equal((await queue(owner, 'delete', historyMode)).status, 403);
+    assert.equal((await queue(other, 'delete', { ...historyMode, confirm: null })).status, 400);
+    assert.equal((await queue(other, 'complete', { ...historyMode, updatedAt: initial.updatedAt })).status, 409);
+
+    const deferred = await defer('complete');
+    await delay(10100);
+    await processPendingKanbanActions();
+    assert.equal((await getTicket()).status, 'OPEN');
+    assert.ok((await history()).pending.some(item => item.requestId === deferred.requestId &&
+      item.mode === historyMode.mode && item.remainingMs === null));
+    assert.equal((await (await view(other)).json()).pending.some(item => item.requestId === deferred.requestId), false);
+    assert.ok([403, 404, 409].includes((await commit(specialist, deferred.requestId)).status));
+    assert.ok([403, 404, 409].includes((await undo(specialist, deferred.requestId)).status));
+    assert.equal((await undo(other, deferred.requestId)).status, 200);
+    assert.equal((await getTicket()).status, 'OPEN');
+
+    const redo = await defer('complete');
+    assert.notEqual(redo.requestId, deferred.requestId);
+    const committed = Promise.all(liveSockets.map(socket => once(socket, 'kanban:changed', {
+      signal: AbortSignal.timeout(5000),
+    })));
+    assert.equal((await commit(other, redo.requestId)).status, 200);
+    await committed;
+    assert.equal((await commit(other, redo.requestId)).status, 200);
+    const completed = await getTicket();
+    assert.equal(completed.status, 'CLOSED');
+    assert.equal((await undo(other, redo.requestId)).status, 409);
+
+    const undoRemoval = await defer('delete', { updatedAt: completed.updatedAt });
+    assert.equal((await undo(other, undoRemoval.requestId)).status, 200);
+    assert.equal(await prisma.feedbackAttachment.count({ where: { id: attachment.id } }), 1);
+    const staleDeferred = await defer('delete', { updatedAt: completed.updatedAt });
+    await changeFeedbackTicket(author, id, { type: 'reopen' });
+    assert.equal((await commit(other, staleDeferred.requestId)).status, 409);
+    await processPendingKanbanActions();
+    assert.ok(await getTicket());
+    await move(colleague, 'OPEN', (await getTicket()).updatedAt);
+    const newBaseline = await feedbackDetail(author, id);
+
+    baselineVersion = newBaseline.ticket.updatedAt;
     const completion = await submit(other, 'complete');
     const board = await (await view(other)).json();
     assert.ok(board.pending.some(item => item.ticketId === id && item.requestId === completion.requestId && item.action === 'complete'));
@@ -173,7 +229,7 @@ async function run() {
 
     const removal = await submit(other, 'delete');
     assert.equal((await undo(other, removal.requestId)).status, 200);
-    assert.equal((await feedbackDetail(author, id)).messages.length, detail.messages.length);
+    assert.equal((await feedbackDetail(author, id)).messages.length, newBaseline.messages.length);
     assert.equal(await prisma.feedbackAttachment.count({ where: { id: attachment.id } }), 1);
 
     const staleRemoval = await submit(other, 'delete');
@@ -181,7 +237,7 @@ async function run() {
     await delay(staleRemoval.remainingMs + 50);
     await processPendingKanbanActions();
     const amended = await feedbackDetail(author, id);
-    assert.equal(amended.messages.length, detail.messages.length + 1);
+    assert.equal(amended.messages.length, newBaseline.messages.length + 1);
     assert.equal(amended.ticket.status, 'OPEN');
     const outcomes = await prisma.kanbanPendingAction.findMany({
       where: { requestId: { in: [completion.requestId, removal.requestId, staleRemoval.requestId] } },
@@ -202,12 +258,10 @@ async function run() {
     const finished = await getTicket();
     assert.equal(finished.status, 'CLOSED');
 
-    const finalRemoval = await submit(other, 'delete', { updatedAt: finished.updatedAt });
-    await delay(Math.floor(finalRemoval.remainingMs / 2));
+    const finalRemoval = await defer('delete', { updatedAt: finished.updatedAt });
     assert.equal((await feedbackDetail(author, id)).messages.length, amended.messages.length + 1);
     const deleted = Promise.all(liveSockets.map(socket => once(socket, 'kanban:changed', { signal: AbortSignal.timeout(15000) })));
-    await delay(Math.ceil(finalRemoval.remainingMs / 2) + 50);
-    await processPendingKanbanActions();
+    assert.equal((await commit(other, finalRemoval.requestId)).status, 200);
     await deleted;
     assert.deepEqual((await (await view(specialist)).json()).tickets, []);
     await assert.rejects(feedbackDetail(author, id), { status: 404 });
