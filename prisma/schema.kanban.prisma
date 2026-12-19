@@ -12,3 +12,12 @@ model KanbanTask {
 
   @@index([columnKey, createdAt])
 }
+
+model KanbanHiddenTicket {
+  ticketId        Int            @id
+  ticket          FeedbackTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  ticketUpdatedAt DateTime
+  hiddenById      Int?
+  hiddenBy        User?          @relation(fields: [hiddenById], references: [id], onDelete: SetNull)
+  hiddenAt        DateTime       @default(now())
+}
