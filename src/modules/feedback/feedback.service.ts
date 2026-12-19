@@ -7,7 +7,7 @@ import { authorizedUsers } from './feedback.permissions';
 import { notifyKanbanChanged } from '../kanban/socket';
 
 type Tx = Prisma.TransactionClient;
-type Actor = { userId: number; canManage: boolean };
+type Actor = { userId: number; canManage: boolean; isAdmin: boolean };
 type MessageInput = { clientMessageId: string; text: string; attachmentIds: string[] };
 type CreateInput = MessageInput & {
   clientTicketId: string;
@@ -33,7 +33,7 @@ export async function feedbackActor(userId: number): Promise<Actor> {
   if (!actor) throw forbidden();
   const access = await explainServiceAccessForUser(userId, { serviceKey: "feedback" });
   if (!access?.access.visible || !access.access.enabled) throw forbidden();
-  return actor;
+  return { ...actor, isAdmin: access.context.isAdmin };
 }
 
 export function canReadFeedbackTicket(actor: Actor, ticket: Pick<FeedbackTicket, 'ownerId'>) {
@@ -135,7 +135,7 @@ export async function sendFeedbackMessage(actor: Actor, id: number, input: Messa
     if (ticket.status === 'CLOSED') throw conflict('Откройте обращение, чтобы ответить');
     const message = await insertMessage(db, ticket, actor, input);
     const status = owner && ticket.status === 'NEEDS_INFO' ? 'IN_PROGRESS' : ticket.status;
-    await db.feedbackTicket.update({ where: { id }, data: { status, updatedAt: new Date() } });
+    await db.feedbackTicket.update({ where: { id }, data: { status, updatedAt: new Date(Math.max(Date.now(), ticket.updatedAt.getTime() + 1)) } });
     if (status !== ticket.status) await insertTimeline(db, id, actor, `Статус: ${statusLabels[status]}`);
     await emit(db, ticket, actor, 'MESSAGE', message.id);
   });
@@ -256,6 +256,22 @@ async function ticketDtos(actor: Actor, tickets: ListedTicket[]) {
   });
 }
 
+export async function hideFeedbackFromKanban(actor: Actor, id: number, updatedAt: Date) {
+  if (!actor.canManage || !actor.isAdmin) throw forbidden();
+  await transaction(181936, id, async db => {
+    const ticket = await visibleTicket(db, actor, id);
+    if (ticket.updatedAt.getTime() !== updatedAt.getTime()) {
+      throw conflict('Обращение уже изменилось. Попробуйте ещё раз');
+    }
+    await db.$executeRaw`
+      INSERT INTO "KanbanHiddenTicket" ("ticketId", "ticketUpdatedAt", "hiddenById")
+      VALUES (${id}, ${ticket.updatedAt}, ${actor.userId})
+      ON CONFLICT ("ticketId") DO UPDATE SET "ticketUpdatedAt" = EXCLUDED."ticketUpdatedAt",
+        "hiddenById" = EXCLUDED."hiddenById", "hiddenAt" = NOW()
+    `;
+  });
+}
+
 export async function listFeedbackBoard(actor: Actor) {
   if (!actor.canManage) throw forbidden();
   const tickets = await prisma.feedbackTicket.findMany({
@@ -265,10 +281,16 @@ export async function listFeedbackBoard(actor: Actor) {
       owner: { select: nameSelect }, assignee: { select: nameSelect },
     },
   });
-  const counts = await unreadByTicket(actor.userId, tickets.map(ticket => ticket.id));
-  return tickets.map(({ owner, assignee, ...ticket }) => ({
+  const hidden = await prisma.$queryRaw<{ ticketId: number; ticketUpdatedAt: Date }[]>`
+    SELECT h."ticketId", h."ticketUpdatedAt" FROM "KanbanHiddenTicket" h
+    JOIN "FeedbackTicket" t ON t.id = h."ticketId" AND t."updatedAt" = h."ticketUpdatedAt"
+  `;
+  const hiddenVersions = new Map(hidden.map(row => [row.ticketId, row.ticketUpdatedAt.getTime()]));
+  const visible = tickets.filter(ticket => hiddenVersions.get(ticket.id) !== ticket.updatedAt.getTime());
+  const counts = await unreadByTicket(actor.userId, visible.map(ticket => ticket.id));
+  return visible.map(({ owner, assignee, ...ticket }) => ({
     ...ticket, ownerName: displayName(owner), assigneeName: assignee ? displayName(assignee) : null,
-    unreadCount: counts.get(ticket.id) ?? 0,
+    unreadCount: counts.get(ticket.id) ?? 0, canDelete: actor.isAdmin,
   }));
 }
 
