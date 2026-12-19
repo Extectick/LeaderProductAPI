@@ -83,7 +83,7 @@ async function dispatch(key: RecipientKey, io: Server) {
       )
       SELECT claimed.*, e."ticketId", e."actorId", e.type::text, t."ownerId", t."assigneeId", t.status::text
       FROM claimed JOIN "FeedbackEvent" e ON e.id = claimed."eventId"
-      JOIN "FeedbackTicket" t ON t.id = e."ticketId"`;
+      JOIN "FeedbackTicket" t ON t.id = e."ticketId" AND t."kanbanTrashedAt" IS NULL`;
     if (row && await deliver(row, io)) {
       await prisma.$executeRaw`UPDATE "FeedbackEventRecipient" SET "deliveredAt" = NOW()
         WHERE "eventId" = ${key.eventId} AND "userId" = ${key.userId}`;
@@ -108,9 +108,11 @@ export function startFeedbackDelivery(io: Server) {
     running = true;
     try {
       const pending = await prisma.$queryRaw<RecipientKey[]>`
-        SELECT id, "eventId", "userId" FROM "FeedbackEventRecipient"
-        WHERE "deliveredAt" IS NULL AND "dueAt" <= NOW() AND "attempts" < 10
-        ORDER BY "dueAt", "eventId", "userId" LIMIT 30`;
+        SELECT r.id, r."eventId", r."userId" FROM "FeedbackEventRecipient" r
+        JOIN "FeedbackEvent" e ON e.id = r."eventId"
+        JOIN "FeedbackTicket" t ON t.id = e."ticketId"
+        WHERE r."deliveredAt" IS NULL AND r."dueAt" <= NOW() AND r."attempts" < 10 AND t."kanbanTrashedAt" IS NULL
+        ORDER BY r."dueAt", r."eventId", r."userId" LIMIT 30`;
       for (const key of pending) {
         await dispatch(key, io).catch(error => console.warn('[feedback] delivery retry', {code: error?.code}));
       }
