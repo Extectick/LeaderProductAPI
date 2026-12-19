@@ -1,3 +1,4 @@
+import { startPendingKanbanActions } from './pending';
 import type { Namespace, Server, Socket } from 'socket.io';
 import { resolveServiceAccessForUser } from '../../services/serviceAccess';
 
@@ -11,6 +12,7 @@ async function canReadBoard(userId: number) {
 export function registerKanbanSocket(io: Server, authenticate: (socket: Socket, next: (error?: Error) => void) => void) {
   const board = io.of('/kanban');
   namespace = board;
+  startPendingKanbanActions();
   board.use(authenticate);
   board.use(async (socket, next) => {
     const { userId, exp } = socket.data.user ?? {};

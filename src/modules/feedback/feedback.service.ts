@@ -40,13 +40,13 @@ export function canReadFeedbackTicket(actor: Actor, ticket: Pick<FeedbackTicket,
   return actor.userId === ticket.ownerId || actor.canManage;
 }
 
-async function visibleTicket(db: Tx, actor: Actor, id: number) {
+export async function visibleTicket(db: Tx, actor: Actor, id: number) {
   const ticket = await db.feedbackTicket.findUnique({ where: { id } });
   if (!ticket || !canReadFeedbackTicket(actor, ticket)) throw feedbackNotFound();
   return ticket;
 }
 
-async function transaction<T>(namespace: number, id: number, work: (db: Tx) => Promise<T>) {
+export async function transaction<T>(namespace: number, id: number, work: (db: Tx) => Promise<T>) {
   const result = await prisma.$transaction(async db => {
     await db.$executeRaw`SELECT pg_advisory_xact_lock(${namespace}::int, ${id}::int)`;
     return work(db);
@@ -144,54 +144,56 @@ export async function sendFeedbackMessage(actor: Actor, id: number, input: Messa
 type Action = { type: 'board'; status: FeedbackStatus; updatedAt: Date } | { type: 'claim' | 'reopen' } | { type: 'status'; status: Exclude<FeedbackStatus, 'OPEN'> };
 
 export async function changeFeedbackTicket(actor: Actor, id: number, action: Action) {
-  await transaction(181936, id, async db => {
-    const ticket = await visibleTicket(db, actor, id);
-    let assigneeId = ticket.assigneeId;
-    let status: FeedbackStatus;
-    let event: FeedbackEventType;
-    if (action.type === 'claim') {
-      if (!actor.canManage || ticket.ownerId === actor.userId) throw forbidden();
-      if (assigneeId === actor.userId) return;
-      if (assigneeId !== null || ticket.status !== 'OPEN') throw conflict('Обращение недоступно для назначения');
-      assigneeId = actor.userId;
-      status = 'IN_PROGRESS';
-      event = 'CLAIMED';
-    } else if (action.type === 'reopen') {
-      if (ticket.ownerId !== actor.userId) requireAssigned(actor, ticket);
-      if (ticket.status !== 'CLOSED') return;
-      status = assigneeId === null ? 'OPEN' : 'IN_PROGRESS';
-      event = 'REOPENED';
-    } else if (action.type === 'board') {
-      if (ticket.updatedAt.getTime() !== action.updatedAt.getTime()) {
-        throw conflict('Обращение уже изменилось. Попробуйте ещё раз');
-      }
-      if (!canChangeBoardTicket(actor, ticket)) throw forbidden();
-      if (action.status === ticket.status) return;
-      status = action.status;
-      const reopenStatus = assigneeId === null ? 'OPEN' : 'IN_PROGRESS';
-      if (ticket.status === 'CLOSED' && status !== reopenStatus) throw conflict('Недопустимый статус при открытии обращения');
-      if (ticket.ownerId === actor.userId) {
-        if (ticket.status !== 'CLOSED' && status !== 'CLOSED') throw forbidden();
-      } else {
-        assigneeId = status === 'OPEN' ? null : actor.userId;
-      }
-      event = ticket.status === 'CLOSED' ? 'REOPENED'
-        : status === 'CLOSED' ? 'CLOSED' : 'STATUS_CHANGED';
-    } else if (action.type === 'status') {
-      if (ticket.ownerId !== actor.userId || action.status !== 'CLOSED') requireAssigned(actor, ticket);
-      if (ticket.status === action.status) return;
-      if (ticket.status === 'CLOSED') throw conflict('Сначала откройте обращение');
-      status = action.status;
-      event = status === 'CLOSED' ? 'CLOSED' : 'STATUS_CHANGED';
-    } else {
-      throw conflict('Недопустимое действие');
+  await transaction(181936, id, db => applyFeedbackChange(db, actor, id, action));
+}
+
+export async function applyFeedbackChange(db: Tx, actor: Actor, id: number, action: Action) {
+  const ticket = await visibleTicket(db, actor, id);
+  let assigneeId = ticket.assigneeId;
+  let status: FeedbackStatus;
+  let event: FeedbackEventType;
+  if (action.type === 'claim') {
+    if (!actor.canManage || ticket.ownerId === actor.userId) throw forbidden();
+    if (assigneeId === actor.userId) return;
+    if (assigneeId !== null || ticket.status !== 'OPEN') throw conflict('Обращение недоступно для назначения');
+    assigneeId = actor.userId;
+    status = 'IN_PROGRESS';
+    event = 'CLAIMED';
+  } else if (action.type === 'reopen') {
+    if (ticket.ownerId !== actor.userId) requireAssigned(actor, ticket);
+    if (ticket.status !== 'CLOSED') return;
+    status = assigneeId === null ? 'OPEN' : 'IN_PROGRESS';
+    event = 'REOPENED';
+  } else if (action.type === 'board') {
+    if (ticket.updatedAt.getTime() !== action.updatedAt.getTime()) {
+      throw conflict('Обращение уже изменилось. Попробуйте ещё раз');
     }
-    const updated = await db.feedbackTicket.update({ where: { id }, data: { status, assigneeId, updatedAt: new Date(Math.max(Date.now(), ticket.updatedAt.getTime() + 1)) } });
-    const text = event === 'CLAIMED' ? 'Специалист взял обращение в работу'
-      : event === 'REOPENED' && action.type !== 'board' ? 'Обращение открыто повторно' : `Статус: ${statusLabels[status]}`;
-    const message = await insertTimeline(db, id, actor, text);
-    await emit(db, updated, actor, event, message.id);
-  });
+    if (!canChangeBoardTicket(actor, ticket)) throw forbidden();
+    if (action.status === ticket.status) return;
+    status = action.status;
+    const reopenStatus = assigneeId === null ? 'OPEN' : 'IN_PROGRESS';
+    if (ticket.status === 'CLOSED' && status !== reopenStatus) throw conflict('Недопустимый статус при открытии обращения');
+    if (ticket.ownerId === actor.userId) {
+      if (ticket.status !== 'CLOSED' && status !== 'CLOSED') throw forbidden();
+    } else {
+      assigneeId = status === 'OPEN' ? null : actor.userId;
+    }
+    event = ticket.status === 'CLOSED' ? 'REOPENED'
+      : status === 'CLOSED' ? 'CLOSED' : 'STATUS_CHANGED';
+  } else if (action.type === 'status') {
+    if (ticket.ownerId !== actor.userId || action.status !== 'CLOSED') requireAssigned(actor, ticket);
+    if (ticket.status === action.status) return;
+    if (ticket.status === 'CLOSED') throw conflict('Сначала откройте обращение');
+    status = action.status;
+    event = status === 'CLOSED' ? 'CLOSED' : 'STATUS_CHANGED';
+  } else {
+    throw conflict('Недопустимое действие');
+  }
+  const updated = await db.feedbackTicket.update({ where: { id }, data: { status, assigneeId, updatedAt: new Date(Math.max(Date.now(), ticket.updatedAt.getTime() + 1)) } });
+  const text = event === 'CLAIMED' ? 'Специалист взял обращение в работу'
+    : event === 'REOPENED' && action.type !== 'board' ? 'Обращение открыто повторно' : `Статус: ${statusLabels[status]}`;
+  const message = await insertTimeline(db, id, actor, text);
+  await emit(db, updated, actor, event, message.id);
 }
 
 const nameSelect = { firstName: true, lastName: true } as const;
@@ -255,7 +257,7 @@ async function ticketDtos(actor: Actor, tickets: ListedTicket[]) {
   });
 }
 
-function canChangeBoardTicket(actor: Actor, ticket: Pick<FeedbackTicket, 'ownerId' | 'assigneeId'>) {
+export function canChangeBoardTicket(actor: Actor, ticket: Pick<FeedbackTicket, 'ownerId' | 'assigneeId'>) {
   return actor.canManage && (ticket.ownerId === actor.userId || ticket.assigneeId === null || ticket.assigneeId === actor.userId);
 }
 
