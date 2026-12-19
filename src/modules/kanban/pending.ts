@@ -15,7 +15,7 @@ const remaining = 'GREATEST(0, CEIL(EXTRACT(EPOCH FROM ("executeAt" - clock_time
 export async function listKanbanPending(actorId: number) {
   return prisma.$queryRawUnsafe<Pick<Pending, 'requestId' | 'ticketId' | 'action' | 'remainingMs'>[]>(
     `SELECT "requestId", "ticketId", "action", ${remaining} AS "remainingMs" FROM "KanbanPendingAction"
-    WHERE "actorId" = $1 AND "outcome" IS NULL AND "executeAt" > clock_timestamp()
+    WHERE "actorId" = $1 AND "outcome" IS NULL
     AND EXISTS (SELECT 1 FROM "FeedbackTicket" t WHERE t.id = "ticketId" AND t."updatedAt" = "version")
     ORDER BY "executeAt"`, actorId,
   );
