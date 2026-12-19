@@ -28,6 +28,9 @@ enum FeedbackCategory {
 
 model FeedbackTicket {
   kanbanHidden   KanbanHiddenTicket?
+  kanbanTrashedAt DateTime?
+  kanbanHistoryEpoch String? @db.Uuid
+  kanbanHistory  KanbanCardHistory[]
   id             Int            @id @default(autoincrement())
   ownerId        Int
   owner          User           @relation("FeedbackOwner", fields: [ownerId], references: [id], onDelete: Restrict)

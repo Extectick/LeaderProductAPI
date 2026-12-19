@@ -18,7 +18,7 @@ process.env.FEEDBACK_ENABLED = 'true';
 process.env.NODE_ENV = 'test';
 
 const { default: prisma, pool } = require('../dist/prisma/client');
-const { feedbackActor, createFeedbackTicket, listFeedbackBoard, changeFeedbackTicket, feedbackDetail, sendFeedbackMessage } =
+const { feedbackActor, createFeedbackTicket, listFeedbackBoard, changeFeedbackTicket, feedbackDetail, sendFeedbackMessage, listFeedbackTickets, readFeedbackAttachment } =
   require('../dist/modules/feedback/feedback.service');
 const { resolveServiceAccessForUser } = require('../dist/services/serviceAccess');
 
@@ -265,10 +265,12 @@ async function run() {
     await deleted;
     assert.deepEqual((await (await view(specialist)).json()).tickets, []);
     await assert.rejects(feedbackDetail(author, id), { status: 404 });
-    assert.equal(await prisma.feedbackMessage.count({ where: { ticketId: id } }), 0);
-    assert.equal(await prisma.feedbackEvent.count({ where: { ticketId: id } }), 0);
-    assert.equal(await prisma.feedbackRead.count({ where: { ticketId: id } }), 0);
-    assert.equal(await prisma.feedbackAttachment.count({ where: { id: attachment.id } }), 0);
+    assert.equal(await prisma.feedbackMessage.count({ where: { ticketId: id } }), amended.messages.length + 1);
+    assert.ok(await prisma.feedbackEvent.count({ where: { ticketId: id } }));
+    assert.equal(await prisma.feedbackRead.count({ where: { ticketId: id } }), 1);
+    assert.equal(await prisma.feedbackAttachment.count({ where: { id: attachment.id } }), 1);
+    await assert.rejects(readFeedbackAttachment(author, attachment.id), { status: 404 });
+    assert.equal((await listFeedbackTickets(author, { scope: 'mine', limit: 10 })).tickets.length, 0);
   } finally {
     for (const socket of liveSockets) socket.disconnect();
   }
@@ -321,6 +323,71 @@ async function run() {
   assert.equal((await own()).assigneeId, null);
   await moveOwn('IN_PROGRESS');
   assert.equal((await own()).assigneeId, owner.id);
+  const api = async (path, account, method = 'GET', data, expected = 200) => {
+    const response = await fetch(base + '/api/kanban' + path, {
+      headers: headers(account), method, body: data === undefined ? undefined : JSON.stringify(data),
+    });
+    const body = await response.json();
+    assert.equal(response.status, expected, JSON.stringify(body));
+    return body;
+  };
+  assert.deepEqual(new Set((await api('/assignees', owner)).assignees.map(account => account.id)),
+    new Set([owner.id, specialist.id, other.id]));
+  const data = { subject: 'Новая задача из доски', text: 'Содержание задачи', requestId: randomUUID() };
+  const [first, retry] = await Promise.all([
+    api('/tickets', owner, 'POST', data),
+    api('/tickets', owner, 'POST', data),
+  ]);
+  assert.deepEqual(first, retry);
+  const taskPath = '/tickets/' + first.ticketId;
+  const ticket = (await (await view(owner)).json()).tickets.find(entry => entry.id === first.ticketId);
+  assert.equal(ticket.lastMessageText, data.text);
+  assert.ok(ticket.lastMessageAt);
+  assert.equal(ticket.canAssign, true);
+  const items = (await listFeedbackTickets(author, { scope: 'queue', limit: 10 })).tickets;
+  assert.equal(items.find(entry => entry.id === first.ticketId).category, 'SUGGESTION');
+  const assign = (account, assigneeId, updatedAt, expected) => api(
+    taskPath + '/assignee', account, 'PATCH', { assigneeId, updatedAt }, expected,
+  );
+  const replay = (token, direction, updatedAt, account = owner, expected = 200) => api(
+    '/history/' + token + '/' + direction, account, 'POST', { updatedAt }, expected,
+  );
+  const unavailable = await user('Без доступа к доске');
+  await assign(owner, unavailable.id, ticket.updatedAt, 409);
+  const assigned = await assign(owner, specialist.id, ticket.updatedAt);
+  assert.equal(assigned.status, 'IN_PROGRESS');
+  assert.equal(assigned.assigneeName, 'Исполнитель');
+  await assign(other, other.id, assigned.updatedAt, 403);
+  await replay(assigned.historyId, 'undo', assigned.updatedAt, specialist, 409);
+  const completed = await api(taskPath, owner, 'PATCH', { status: 'CLOSED', updatedAt: assigned.updatedAt });
+  const trashed = await api(taskPath + '/trash', owner, 'POST', { updatedAt: completed.updatedAt });
+  assert.equal(trashed.trashed, true);
+  assert.equal((await api('/trash', owner)).tickets.some(item => item.id === first.ticketId), true);
+  assert.equal((await (await view(owner)).json()).tickets.some(item => item.id === first.ticketId), false);
+  await assert.rejects(sendFeedbackMessage(author, first.ticketId, {
+    clientMessageId: 'trash-followup', text: 'reply', attachmentIds: [],
+  }), { status: 404 });
+  const untrash = await replay(trashed.historyId, 'undo', trashed.updatedAt);
+  assert.equal(untrash.trashed, false);
+  assert.equal(untrash.status, 'CLOSED');
+  assert.equal((await feedbackDetail(author, first.ticketId)).messages[0].text, data.text);
+  const reopen = await replay(completed.historyId, 'undo', untrash.updatedAt);
+  assert.equal(reopen.status, 'IN_PROGRESS');
+  const unassign = await replay(assigned.historyId, 'undo', reopen.updatedAt);
+  assert.equal(unassign.assigneeId, null);
+  assert.equal(unassign.status, 'OPEN');
+  const reassign = await replay(assigned.historyId, 'redo', unassign.updatedAt);
+  const reclose = await replay(completed.historyId, 'redo', reassign.updatedAt);
+  const retrash = await replay(trashed.historyId, 'redo', reclose.updatedAt);
+  assert.equal(retrash.trashed, true);
+  const restored = await api(taskPath + '/restore', owner, 'POST', { updatedAt: retrash.updatedAt });
+  assert.equal(restored.status, 'CLOSED');
+  assert.equal(restored.trashed, false);
+  assert.equal(restored.assigneeId, specialist.id);
+  assert.equal((await feedbackDetail(author, first.ticketId)).messages[0].text, data.text);
+  const peerMove = await api(taskPath, specialist, 'PATCH', { status: 'IN_PROGRESS', updatedAt: restored.updatedAt });
+  const returnToClosed = await api(taskPath, specialist, 'PATCH', { status: 'CLOSED', updatedAt: peerMove.updatedAt });
+  await replay(restored.historyId, 'undo', returnToClosed.updatedAt, owner, 409);
   console.log('Feedback board integration passed');
 }
 

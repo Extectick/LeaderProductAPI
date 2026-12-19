@@ -34,3 +34,20 @@ model KanbanPendingAction {
   @@index([outcome, executeAt])
   @@index([actorId, outcome])
 }
+
+model KanbanCardHistory {
+  id                 String          @id @db.Uuid
+  ticketId           Int
+  ticket             FeedbackTicket  @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  actorId            Int
+  epoch              String          @db.Uuid
+  previousTrashed    Boolean
+  nextTrashed        Boolean
+  previousStatus     FeedbackStatus
+  previousAssigneeId Int?
+  nextStatus         FeedbackStatus
+  nextAssigneeId     Int?
+  undone             Boolean         @default(false)
+
+  @@index([ticketId])
+}

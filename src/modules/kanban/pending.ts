@@ -1,9 +1,10 @@
 import prisma from '../../prisma/client';
 import { resolveServiceAccessForUser } from '../../services/serviceAccess';
 import {
-  applyFeedbackChange, canChangeBoardTicket, feedbackActor, FeedbackError, transaction, visibleTicket,
+  canChangeBoardTicket, feedbackActor, FeedbackError, transaction, visibleTicket,
 } from '../feedback/feedback.service';
 import { notifyKanbanChanged } from './socket';
+import { moveKanbanCard, trashKanbanCard, type Mutation } from './workspace';
 
 type Action = 'delete' | 'complete';
 type Mode = 'untilNextAction';
@@ -82,7 +83,9 @@ export async function commitKanbanAction(actorId: number, requestId: string) {
     SELECT "ticketId", "actorId", "requestId" FROM "KanbanPendingAction"
     WHERE "requestId" = ${requestId}::uuid AND "actorId" = ${actorId}
       AND "executeAt" = 'infinity'::timestamp`;
-  if (!item || await settleKanbanAction(item, true) !== 'applied') throw unavailable();
+  const result = item && await settleKanbanAction(item, true);
+  if (result?.outcome !== 'applied') throw unavailable();
+  return result.change;
 }
 
 async function settleKanbanAction(item: Pick<Pending, 'ticketId' | 'actorId' | 'requestId'>, explicit = false) {
@@ -90,9 +93,9 @@ async function settleKanbanAction(item: Pick<Pending, 'ticketId' | 'actorId' | '
     const [row] = await db.$queryRaw<(Pick<Pending, 'action' | 'version' | 'outcome'> & { due: boolean })[]>`
       SELECT "action", "version", "outcome", "executeAt" <= clock_timestamp() AS due
       FROM "KanbanPendingAction" WHERE "requestId" = ${item.requestId}::uuid FOR UPDATE`;
-    if (!row || row.outcome) return row?.outcome;
+    if (!row || row.outcome) return { outcome: row?.outcome };
     const ticket = await db.feedbackTicket.findUnique({ where: { id: item.ticketId } });
-    const current = ticket && ticket.updatedAt.getTime() === row.version.getTime();
+    const current = ticket && !ticket.kanbanTrashedAt && ticket.updatedAt.getTime() === row.version.getTime();
     if (current && !row.due && !explicit) return;
     const access = current && await resolveServiceAccessForUser(item.actorId, 'kanban');
     const actor = access && access.visible && access.enabled ? await feedbackActor(item.actorId).catch(error => {
@@ -101,14 +104,15 @@ async function settleKanbanAction(item: Pick<Pending, 'ticketId' | 'actorId' | '
     }) : null;
     const allowed = actor && current && canChangeBoardTicket(actor, ticket)
       && (row.action !== 'complete' || ticket.status !== 'CLOSED');
+    let change: Mutation | undefined;
     if (allowed) {
-      if (row.action === 'delete') await db.feedbackTicket.delete({ where: { id: item.ticketId } });
-      else await applyFeedbackChange(db, actor, item.ticketId, { type: 'board', status: 'CLOSED', updatedAt: row.version });
+      if (row.action === 'delete') change = await trashKanbanCard(db, actor, item.ticketId, true, row.version);
+      else change = await moveKanbanCard(db, actor, item.ticketId, 'CLOSED', row.version);
     }
     const outcome = allowed ? 'applied' : 'cancelled';
     await db.$executeRaw`UPDATE "KanbanPendingAction" SET "outcome" = ${outcome}
       WHERE "requestId" = ${item.requestId}::uuid`;
-    return outcome;
+    return { outcome, change };
   });
 }
 
