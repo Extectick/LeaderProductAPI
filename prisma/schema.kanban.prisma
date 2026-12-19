@@ -21,3 +21,16 @@ model KanbanHiddenTicket {
   hiddenBy        User?          @relation(fields: [hiddenById], references: [id], onDelete: SetNull)
   hiddenAt        DateTime       @default(now())
 }
+
+model KanbanPendingAction {
+  requestId String   @id @db.Uuid
+  ticketId  Int
+  actorId   Int
+  action    String
+  version   DateTime
+  executeAt DateTime
+  outcome   String?
+
+  @@index([outcome, executeAt])
+  @@index([actorId, outcome])
+}

@@ -1,3 +1,4 @@
+import { listKanbanPending, scheduleKanbanAction, undoKanbanAction } from './pending';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { FeedbackStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -26,7 +27,25 @@ async function boardActor(req: Request) {
 
 kanbanRouter.get('/board', async (req, res) => {
   const actor = await boardActor(req);
-  res.json({ tickets: await listFeedbackBoard(actor), userId: actor.userId });
+  res.json({ tickets: await listFeedbackBoard(actor), userId: actor.userId, pending: await listKanbanPending(actor.userId) });
+});
+
+const schedule = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('delete'), updatedAt: z.iso.datetime(), requestId: z.uuid(), confirm: z.literal('DELETE_FEEDBACK') }).strict(),
+  z.object({ action: z.literal('complete'), updatedAt: z.iso.datetime(), requestId: z.uuid() }).strict(),
+]);
+
+kanbanRouter.post('/tickets/:id/pending', async (req, res) => {
+  const actor = await boardActor(req);
+  const id = ticketId.parse(req.params.id);
+  const input = schedule.parse(req.body);
+  res.json(await scheduleKanbanAction(actor, id, { ...input, updatedAt: new Date(input.updatedAt) }));
+});
+
+kanbanRouter.post('/pending/:requestId/undo', async (req, res) => {
+  const actor = await boardActor(req);
+  await undoKanbanAction(actor.userId, z.uuid().parse(req.params.requestId));
+  res.json({ ok: true });
 });
 
 kanbanRouter.patch('/tickets/:id', async (req, res) => {
