@@ -10,7 +10,7 @@ type Pending = { requestId: string; ticketId: number; actorId: number; action: A
 
 const unavailable = () => new FeedbackError(409, 'KANBAN_ACTION_CONFLICT', 'Действие уже завершено или обращение изменилось');
 const forbidden = () => new FeedbackError(403, 'FEEDBACK_FORBIDDEN', 'Нет доступа к действию');
-const remaining = 'GREATEST(0, CEIL(EXTRACT(EPOCH FROM ("executeAt" - clock_timestamp())) * 1000))::integer';
+const remaining = 'LEAST(10000, GREATEST(0, CEIL(EXTRACT(EPOCH FROM ("executeAt" - clock_timestamp())) * 1000)))::integer';
 
 export async function listKanbanPending(actorId: number) {
   return prisma.$queryRawUnsafe<Pick<Pending, 'requestId' | 'ticketId' | 'action' | 'remainingMs'>[]>(
