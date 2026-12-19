@@ -171,11 +171,12 @@ export async function applyFeedbackChange(db: Tx, actor: Actor, id: number, acti
     if (!canChangeBoardTicket(actor, ticket)) throw forbidden();
     if (action.status === ticket.status) return { updatedAt: ticket.updatedAt, previousStatus: ticket.status };
     status = action.status;
-    const reopenStatus = assigneeId === null ? 'OPEN' : 'IN_PROGRESS';
-    if (ticket.status === 'CLOSED' && status !== reopenStatus) throw conflict('Недопустимый статус при открытии обращения');
     if (ticket.ownerId === actor.userId) {
-      if (ticket.status !== 'CLOSED' && status !== 'CLOSED') throw forbidden();
+      if (status === 'OPEN') assigneeId = null;
+      else if (status !== 'CLOSED' && assigneeId === null) assigneeId = actor.userId;
     } else {
+      const reopenStatus = assigneeId === null ? 'OPEN' : 'IN_PROGRESS';
+      if (ticket.status === 'CLOSED' && status !== reopenStatus) throw conflict('Недопустимый статус при открытии обращения');
       assigneeId = status === 'OPEN' ? null : actor.userId;
     }
     event = ticket.status === 'CLOSED' ? 'REOPENED'
