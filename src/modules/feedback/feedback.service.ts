@@ -294,7 +294,7 @@ export async function listFeedbackBoard(actor: Actor, trash = false) {
     where: { kanbanTrashedAt: trash ? { not: null } : null },
     orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
     select: {
-      id: true, subject: true, category: true, status: true, ownerId: true, assigneeId: true, updatedAt: true,
+      id: true, subject: true, category: true, status: true, ownerId: true, assigneeId: true, createdAt: true, updatedAt: true,
       owner: { select: nameSelect }, assignee: { select: nameSelect },
       messages: { where: { authorRole: { not: 'SYSTEM' } }, orderBy: { id: 'desc' }, take: 1,
         select: { text: true, createdAt: true } },
@@ -306,13 +306,22 @@ export async function listFeedbackBoard(actor: Actor, trash = false) {
   `;
   const hiddenVersions = new Map(hidden.map(row => [row.ticketId, row.ticketUpdatedAt.getTime()]));
   const visible = tickets.filter(ticket => hiddenVersions.get(ticket.id) !== ticket.updatedAt.getTime());
-  const counts = await unreadByTicket(actor.userId, visible.map(ticket => ticket.id));
+  const ids = visible.map(ticket => ticket.id);
+  const [counts, lastMessages] = await Promise.all([
+    unreadByTicket(actor.userId, ids),
+    trash || !ids.length ? [] : prisma.feedbackTicket.findMany({
+      where: { id: { in: ids }, kanbanTrashedAt: null },
+      select: { id: true, messages: ticketInclude.messages },
+    }),
+  ]);
+  const lastMessageByTicket = new Map(lastMessages.map(({ id, messages }) => [id, messages.length ? messageDto(messages[0]) : null]));
   return visible.map(({ owner, assignee, messages, ...ticket }) => ({
     ...ticket, ownerName: displayName(owner), assigneeName: assignee ? displayName(assignee) : null,
     trashed: trash, canRestore: trash && canChangeBoardTicket(actor, ticket), lastMessageText: messages[0]?.text.slice(0, 200) ?? null,
     lastMessageAt: messages[0]?.createdAt ?? null,
     unreadCount: counts.get(ticket.id) ?? 0, canDelete: canChangeBoardTicket(actor, ticket),
-    canAssign: canChangeBoardTicket(actor, ticket),
+    canAssign: canChangeBoardTicket(actor, ticket), canRename: !trash && canChangeBoardTicket(actor, ticket),
+    lastMessage: lastMessageByTicket.get(ticket.id) ?? null,
   }));
 }
 

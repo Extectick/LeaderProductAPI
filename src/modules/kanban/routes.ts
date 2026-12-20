@@ -7,7 +7,7 @@ import { checkUserStatus } from '../../middleware/checkUserStatus';
 import { authorizeServiceAccess } from '../../middleware/serviceAccess';
 import { createKanbanChat, feedbackActor, FeedbackError, listFeedbackBoard, transaction } from '../feedback/feedback.service';
 
-import { assignKanbanCard, cardMutationDto, listKanbanAssignees, moveKanbanCard, replayKanbanHistory, trashKanbanCard } from './workspace';
+import { assignKanbanCard, cardMutationDto, listKanbanAssignees, moveKanbanCard, renameKanbanCard, replayKanbanHistory, trashKanbanCard } from './workspace';
 
 const ticketId = z.coerce.number().int().positive().max(2_147_483_647);
 const move = z.object({ status: z.nativeEnum(FeedbackStatus), updatedAt: z.iso.datetime() }).strict();
@@ -85,6 +85,15 @@ kanbanRouter.patch('/tickets/:id/assignee', async (req, res) => {
     assigneeId: z.number().int().positive().max(2_147_483_647).nullable(), updatedAt: z.iso.datetime(),
   }).parse(req.body);
   const change = await assignKanbanCard(actor, ticketId.parse(req.params.id), assigneeId, new Date(updatedAt));
+  res.json({ ok: true, ...await cardMutationDto(change) });
+});
+
+kanbanRouter.patch('/tickets/:id/subject', async (req, res) => {
+  const actor = await boardActor(req);
+  const { subject, updatedAt } = z.strictObject({
+    subject: createChat.shape.subject, updatedAt: z.iso.datetime(),
+  }).parse(req.body);
+  const change = await renameKanbanCard(actor, ticketId.parse(req.params.id), subject, new Date(updatedAt));
   res.json({ ok: true, ...await cardMutationDto(change) });
 });
 

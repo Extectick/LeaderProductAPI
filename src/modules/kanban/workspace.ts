@@ -8,7 +8,7 @@ import {
 
 type Actor = Awaited<ReturnType<typeof feedbackActor>>;
 type State = Pick<FeedbackTicket, 'status' | 'assigneeId'> & { trashed: boolean };
-export type Mutation = State & { updatedAt: Date; previousStatus?: FeedbackStatus; historyId?: string };
+export type Mutation = State & { updatedAt: Date; previousStatus?: FeedbackStatus; historyId?: string; subject?: string };
 
 export const changed = () => new FeedbackError(409, 'FEEDBACK_CONFLICT', 'Обращение уже изменилось. Попробуйте ещё раз');
 const forbidden = () => new FeedbackError(403, 'FEEDBACK_FORBIDDEN', 'Нет доступа к действию');
@@ -41,7 +41,8 @@ export async function cardMutationDto(change: Mutation) {
 }
 
 async function recordHistory(db: Prisma.TransactionClient, actor: Actor, before: FeedbackTicket, after: Mutation, id: string = randomUUID()) {
-  if (sameState(state(before), after)) return after;
+  const subjectChanged = after.subject !== undefined && after.subject !== before.subject;
+  if (sameState(state(before), after) && !subjectChanged) return after;
   const prior = before.kanbanHistoryEpoch && await db.kanbanCardHistory.findFirst({
     where: { ticketId: before.id, epoch: before.kanbanHistoryEpoch, actorId: actor.userId },
     select: { epoch: true },
@@ -56,6 +57,8 @@ async function recordHistory(db: Prisma.TransactionClient, actor: Actor, before:
       previousTrashed: before.kanbanTrashedAt !== null, nextTrashed: after.trashed,
       previousStatus: before.status, previousAssigneeId: before.assigneeId,
       nextStatus: after.status, nextAssigneeId: after.assigneeId,
+      previousSubject: subjectChanged ? before.subject : null,
+      nextSubject: subjectChanged ? after.subject : null,
     },
   });
   return { ...after, historyId: id };
@@ -83,6 +86,24 @@ export async function assignKanbanCard(actor: Actor, id: number, assigneeId: num
       : ticket.status === 'OPEN' ? 'IN_PROGRESS' : ticket.status;
     const change = await updateCardState(db, actor, ticket, { status, assigneeId });
     return recordHistory(db, actor, ticket, { ...change, trashed: false });
+  });
+}
+
+async function updateSubject(db: Prisma.TransactionClient, ticket: FeedbackTicket, subject: string) {
+  const updated = await db.feedbackTicket.update({
+    where: { id: ticket.id },
+    data: { subject, updatedAt: new Date(Math.max(Date.now(), ticket.updatedAt.getTime() + 1)) },
+  });
+  return { ...state(updated), subject: updated.subject, updatedAt: updated.updatedAt };
+}
+
+export async function renameKanbanCard(actor: Actor, id: number, subject: string, updatedAt: Date) {
+  return transaction(181936, id, async db => {
+    const ticket = await visibleTicket(db, actor, id);
+    if (!canChangeBoardTicket(actor, ticket)) throw forbidden();
+    if (ticket.updatedAt.getTime() !== updatedAt.getTime()) throw changed();
+    if (ticket.subject === subject) return { ...state(ticket), subject, updatedAt: ticket.updatedAt };
+    return recordHistory(db, actor, ticket, await updateSubject(db, ticket, subject));
   });
 }
 
@@ -120,16 +141,20 @@ export async function replayKanbanHistory(actor: Actor, id: string, direction: '
     const previous = { status: entry.previousStatus, assigneeId: entry.previousAssigneeId, trashed: entry.previousTrashed };
     const next = { status: entry.nextStatus, assigneeId: entry.nextAssigneeId, trashed: entry.nextTrashed };
     const [expected, desired] = direction === 'undo' ? [next, previous] : [previous, next];
-    if (!sameState(state(ticket), expected)) throw changed();
+    const [expectedSubject, desiredSubject] = direction === 'undo'
+      ? [entry.nextSubject, entry.previousSubject] : [entry.previousSubject, entry.nextSubject];
+    if (!sameState(state(ticket), expected) || (expectedSubject !== null && ticket.subject !== expectedSubject)) throw changed();
+    if (desiredSubject !== null && !canChangeBoardTicket(actor, ticket)) throw forbidden();
     if (direction === 'redo' && !canChangeBoardTicket(actor, ticket)) throw forbidden();
     if (desired.assigneeId !== ticket.assigneeId) await checkAssignee(desired.assigneeId);
-    const change = desired.trashed !== expected.trashed
-      ? await updateTrashState(db, ticket, desired.trashed)
-      : { ...await updateCardState(db, actor, ticket, desired), trashed: desired.trashed };
+    let change: Mutation;
+    if (desiredSubject !== null) change = await updateSubject(db, ticket, desiredSubject);
+    else if (desired.trashed !== expected.trashed) change = await updateTrashState(db, ticket, desired.trashed);
+    else change = { ...await updateCardState(db, actor, ticket, desired), trashed: desired.trashed };
     await db.feedbackTicket.update({
       where: { id: ticket.id }, data: { kanbanHistoryEpoch: entry.epoch, updatedAt: change.updatedAt },
     });
     await db.kanbanCardHistory.update({ where: { id }, data: { undone: direction === 'undo' } });
-    return change;
+    return { subject: ticket.subject, ...change };
   });
 }
