@@ -29,6 +29,10 @@ enum FeedbackCategory {
 model FeedbackTicket {
   kanbanHidden   KanbanHiddenTicket?
   kanbanTrashedAt DateTime?
+  kanbanPosition Int?
+  kanbanOrderId String? @db.Uuid
+  kanbanUpdatedAt DateTime?
+  adminComment String?
   kanbanHistoryEpoch String? @db.Uuid
   kanbanHistory  KanbanCardHistory[]
   id             Int            @id @default(autoincrement())

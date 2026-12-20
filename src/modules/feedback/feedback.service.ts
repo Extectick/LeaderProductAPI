@@ -7,7 +7,7 @@ import { authorizedUsers } from './feedback.permissions';
 import { notifyKanbanChanged } from '../kanban/socket';
 
 type Tx = Prisma.TransactionClient;
-type Actor = { userId: number; canManage: boolean };
+type Actor = { userId: number; canManage: boolean; isAdmin: boolean };
 type MessageInput = { clientMessageId: string; text: string; attachmentIds: string[] };
 type CreateInput = MessageInput & {
   clientTicketId: string;
@@ -33,7 +33,7 @@ export async function feedbackActor(userId: number): Promise<Actor> {
   if (!actor) throw forbidden();
   const access = await explainServiceAccessForUser(userId, { serviceKey: "feedback" });
   if (!access?.access.visible || !access.access.enabled) throw forbidden();
-  return actor;
+  return { ...actor, isAdmin: access.access.isAdmin };
 }
 
 export function canReadFeedbackTicket(actor: Actor, ticket: Pick<FeedbackTicket, 'ownerId'>) {
@@ -45,6 +45,14 @@ export async function canUseKanban(userId: number) {
   return access?.visible === true && access.enabled;
 }
 
+export function boardVersion(ticket: Pick<FeedbackTicket, 'updatedAt' | 'kanbanUpdatedAt'>) {
+  return ticket.kanbanUpdatedAt && ticket.kanbanUpdatedAt > ticket.updatedAt ? ticket.kanbanUpdatedAt : ticket.updatedAt;
+}
+
+export function nextBoardVersion(ticket: Parameters<typeof boardVersion>[0]) {
+  return new Date(Math.max(Date.now(), boardVersion(ticket).getTime() + 1));
+}
+
 export async function visibleTicket(db: Tx, actor: Actor, id: number, includeTrash = false) {
   const ticket = await db.feedbackTicket.findUnique({ where: { id } });
   if (!ticket || (!includeTrash && ticket.kanbanTrashedAt) || !canReadFeedbackTicket(actor, ticket)) throw feedbackNotFound();
@@ -53,6 +61,10 @@ export async function visibleTicket(db: Tx, actor: Actor, id: number, includeTra
 
 export async function transaction<T>(namespace: number, id: number, work: (db: Tx) => Promise<T>) {
   const result = await prisma.$transaction(async db => {
+    // Column order and membership share a lock acquired before any per-ticket lock.
+    if (namespace === 181932 || namespace === 181936) {
+      await db.$executeRaw`SELECT pg_advisory_xact_lock(181937, 0)`;
+    }
     await db.$executeRaw`SELECT pg_advisory_xact_lock(${namespace}::int, ${id}::int)`;
     return work(db);
   });
@@ -140,7 +152,7 @@ export async function sendFeedbackMessage(actor: Actor, id: number, input: Messa
     if (ticket.status === 'CLOSED') throw conflict('Откройте обращение, чтобы ответить');
     const message = await insertMessage(db, ticket, actor, input);
     const status = owner && ticket.status === 'NEEDS_INFO' ? 'IN_PROGRESS' : ticket.status;
-    await db.feedbackTicket.update({ where: { id }, data: { status, kanbanHistoryEpoch: null, updatedAt: new Date(Math.max(Date.now(), ticket.updatedAt.getTime() + 1)) } });
+    await db.feedbackTicket.update({ where: { id }, data: { status, kanbanPosition: status !== ticket.status ? null : undefined, kanbanHistoryEpoch: null, updatedAt: nextBoardVersion(ticket) } });
     if (status !== ticket.status) await insertTimeline(db, id, actor, `Статус: ${statusLabels[status]}`);
     await emit(db, ticket, actor, 'MESSAGE', message.id);
   });
@@ -175,11 +187,11 @@ export async function applyFeedbackChange(db: Tx, actor: Actor, id: number, acti
     status = assigneeId === null ? 'OPEN' : 'IN_PROGRESS';
     event = 'REOPENED';
   } else if (action.type === 'board') {
-    if (ticket.updatedAt.getTime() !== action.updatedAt.getTime()) {
+    if (boardVersion(ticket).getTime() !== action.updatedAt.getTime()) {
       throw conflict('Обращение уже изменилось. Попробуйте ещё раз');
     }
     if (!canChangeBoardTicket(actor, ticket)) throw forbidden();
-    if (action.status === ticket.status) return { updatedAt: ticket.updatedAt, previousStatus: ticket.status, status: ticket.status, assigneeId };
+    if (action.status === ticket.status) return { updatedAt: boardVersion(ticket), previousStatus: ticket.status, status: ticket.status, assigneeId };
     status = action.status;
     if (ticket.ownerId === actor.userId) {
       if (status === 'OPEN') assigneeId = null;
@@ -213,7 +225,7 @@ export async function updateCardState(
 ) {
   const updated = await db.feedbackTicket.update({
     where: { id: ticket.id },
-    data: { status, assigneeId, kanbanHistoryEpoch: null, updatedAt: new Date(Math.max(Date.now(), ticket.updatedAt.getTime() + 1)) },
+    data: { status, assigneeId, kanbanPosition: status !== ticket.status ? null : undefined, kanbanHistoryEpoch: null, updatedAt: nextBoardVersion(ticket) },
   });
   const message = await insertTimeline(db, ticket.id, actor, text ?? (
     status === ticket.status ? 'Исполнитель изменён' : `Статус: ${statusLabels[status]}`
@@ -274,7 +286,7 @@ async function unreadByTicket(userId: number, ids: number[]) {
 
 async function ticketDtos(actor: Actor, tickets: ListedTicket[]) {
   const counts = await unreadByTicket(actor.userId, tickets.map(ticket => ticket.id));
-  return tickets.map(({ clientTicketId, assignee, messages, kanbanTrashedAt, kanbanHistoryEpoch, ...ticket }) => {
+  return tickets.map(({ clientTicketId, assignee, messages, kanbanTrashedAt, kanbanHistoryEpoch, kanbanPosition, kanbanOrderId, kanbanUpdatedAt, adminComment, ...ticket }) => {
     const unreadCount = counts.get(ticket.id) ?? 0;
     return {
       ...ticket, assigneeName: assignee ? displayName(assignee) : null,
@@ -292,10 +304,12 @@ export async function listFeedbackBoard(actor: Actor, trash = false) {
   if (!actor.canManage) throw forbidden();
   const tickets = await prisma.feedbackTicket.findMany({
     where: { kanbanTrashedAt: trash ? { not: null } : null },
-    orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+    orderBy: trash ? [{ updatedAt: 'desc' }, { id: 'desc' }]
+      : [{ kanbanPosition: { sort: 'asc', nulls: 'first' } }, { id: 'desc' }],
     select: {
       id: true, subject: true, category: true, status: true, ownerId: true, assigneeId: true, createdAt: true, updatedAt: true,
-      owner: { select: nameSelect }, assignee: { select: nameSelect },
+      adminComment: actor.isAdmin, kanbanUpdatedAt: true,
+      owner: { select: { ...nameSelect, avatarUrl: true } }, assignee: { select: { ...nameSelect, avatarUrl: true } },
       messages: { where: { authorRole: { not: 'SYSTEM' } }, orderBy: { id: 'desc' }, take: 1,
         select: { text: true, createdAt: true } },
     },
@@ -315,8 +329,10 @@ export async function listFeedbackBoard(actor: Actor, trash = false) {
     }),
   ]);
   const lastMessageByTicket = new Map(lastMessages.map(({ id, messages }) => [id, messages.length ? messageDto(messages[0]) : null]));
-  return visible.map(({ owner, assignee, messages, ...ticket }) => ({
-    ...ticket, ownerName: displayName(owner), assigneeName: assignee ? displayName(assignee) : null,
+  return visible.map(({ owner, assignee, messages, kanbanUpdatedAt, ...ticket }) => ({
+    ...ticket, updatedAt: boardVersion({ ...ticket, kanbanUpdatedAt }), chatUpdatedAt: ticket.updatedAt,
+    ownerName: displayName(owner), assigneeName: assignee ? displayName(assignee) : null,
+    ownerAvatarUrl: owner.avatarUrl, assigneeAvatarUrl: assignee?.avatarUrl ?? null, canEditComment: !trash && actor.isAdmin,
     trashed: trash, canRestore: trash && canChangeBoardTicket(actor, ticket), lastMessageText: messages[0]?.text.slice(0, 200) ?? null,
     lastMessageAt: messages[0]?.createdAt ?? null,
     unreadCount: counts.get(ticket.id) ?? 0, canDelete: canChangeBoardTicket(actor, ticket),
