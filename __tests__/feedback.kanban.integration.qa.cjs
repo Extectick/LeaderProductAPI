@@ -344,20 +344,42 @@ async function run() {
   assert.equal(ticket.lastMessageText, data.text);
   assert.ok(ticket.lastMessageAt);
   assert.equal(ticket.canAssign, true);
+  assert.equal(ticket.canRename, true);
+  assert.ok(ticket.createdAt);
   const items = (await listFeedbackTickets(author, { scope: 'queue', limit: 10 })).tickets;
-  assert.equal(items.find(entry => entry.id === first.ticketId).category, 'SUGGESTION');
+  const listedChat = items.find(entry => entry.id === first.ticketId);
+  assert.equal(listedChat.category, 'SUGGESTION');
+  assert.deepEqual(ticket.lastMessage, JSON.parse(JSON.stringify(listedChat.lastMessage)));
   const assign = (account, assigneeId, updatedAt, expected) => api(
     taskPath + '/assignee', account, 'PATCH', { assigneeId, updatedAt }, expected,
   );
   const replay = (token, direction, updatedAt, account = owner, expected = 200) => api(
     '/history/' + token + '/' + direction, account, 'POST', { updatedAt }, expected,
   );
+  const rename = (account, subject, updatedAt, expected) => api(
+    taskPath + '/subject', account, 'PATCH', { subject, updatedAt }, expected,
+  );
+  await rename(owner, '   ', ticket.updatedAt, 400);
+  await rename(owner, 'x'.repeat(201), ticket.updatedAt, 400);
+  const renamed = await rename(owner, '  Новая тема  ', ticket.updatedAt);
+  assert.equal(renamed.subject, 'Новая тема');
+  assert.ok(renamed.historyId);
+  await rename(owner, 'Устаревшее изменение', ticket.updatedAt, 409);
+  const unchanged = await rename(owner, renamed.subject, renamed.updatedAt);
+  assert.equal(unchanged.updatedAt, renamed.updatedAt);
+  assert.equal(unchanged.historyId, undefined);
+  const undoneRename = await replay(renamed.historyId, 'undo', renamed.updatedAt);
+  assert.equal(undoneRename.subject, data.subject);
+  const redoneRename = await replay(renamed.historyId, 'redo', undoneRename.updatedAt);
+  assert.equal(redoneRename.subject, renamed.subject);
+  assert.equal((await feedbackDetail(author, first.ticketId)).ticket.subject, renamed.subject);
   const unavailable = await user('Без доступа к доске');
-  await assign(owner, unavailable.id, ticket.updatedAt, 409);
-  const assigned = await assign(owner, specialist.id, ticket.updatedAt);
+  await assign(owner, unavailable.id, redoneRename.updatedAt, 409);
+  const assigned = await assign(owner, specialist.id, redoneRename.updatedAt);
   assert.equal(assigned.status, 'IN_PROGRESS');
   assert.equal(assigned.assigneeName, 'Исполнитель');
   await assign(other, other.id, assigned.updatedAt, 403);
+  await rename(other, 'Нет доступа', assigned.updatedAt, 403);
   await replay(assigned.historyId, 'undo', assigned.updatedAt, specialist, 409);
   const completed = await api(taskPath, owner, 'PATCH', { status: 'CLOSED', updatedAt: assigned.updatedAt });
   const trashed = await api(taskPath + '/trash', owner, 'POST', { updatedAt: completed.updatedAt });

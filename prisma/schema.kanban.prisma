@@ -47,6 +47,8 @@ model KanbanCardHistory {
   previousAssigneeId Int?
   nextStatus         FeedbackStatus
   nextAssigneeId     Int?
+  previousSubject    String?
+  nextSubject        String?
   undone             Boolean         @default(false)
 
   @@index([ticketId])
