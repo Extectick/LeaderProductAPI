@@ -1,7 +1,7 @@
 import prisma from '../../prisma/client';
 import { resolveServiceAccessForUser } from '../../services/serviceAccess';
 import {
-  canChangeBoardTicket, feedbackActor, FeedbackError, transaction, visibleTicket,
+  boardVersion, canChangeBoardTicket, feedbackActor, FeedbackError, transaction, visibleTicket,
 } from '../feedback/feedback.service';
 import { notifyKanbanChanged } from './socket';
 import { moveKanbanCard, trashKanbanCard, type Mutation } from './workspace';
@@ -21,7 +21,7 @@ export async function listKanbanPending(actorId: number, includeIndefinite = fal
   return prisma.$queryRawUnsafe<Pick<Pending, 'requestId' | 'ticketId' | 'action' | 'remainingMs' | 'mode'>[]>(
     `SELECT "requestId", "ticketId", "action", ${timing} FROM "KanbanPendingAction"
     WHERE "actorId" = $1 AND "outcome" IS NULL AND ($2 OR NOT (${indefinite}))
-    AND EXISTS (SELECT 1 FROM "FeedbackTicket" t WHERE t.id = "ticketId" AND t."updatedAt" = "version")
+    AND EXISTS (SELECT 1 FROM "FeedbackTicket" t WHERE t.id = "ticketId" AND GREATEST(t."updatedAt", t."kanbanUpdatedAt") = "version")
     ORDER BY "executeAt", "requestId"`, actorId, includeIndefinite,
   );
 }
@@ -40,12 +40,12 @@ export async function scheduleKanbanAction(actor: Awaited<ReturnType<typeof feed
     }
     const ticket = await visibleTicket(db, actor, ticketId);
     if (!canChangeBoardTicket(actor, ticket)) throw forbidden();
-    if (ticket.updatedAt.getTime() !== input.updatedAt.getTime() ||
+    if (boardVersion(ticket).getTime() !== input.updatedAt.getTime() ||
         (input.action === 'complete' && ticket.status === 'CLOSED')) throw unavailable();
     const [active] = await db.$queryRaw<{ requestId: string }[]>`
       SELECT "requestId" FROM "KanbanPendingAction" WHERE "ticketId" = ${ticketId} AND "outcome" IS NULL
       AND ("executeAt" <> 'infinity'::timestamp OR "actorId" = ${actor.userId})
-      AND "version" = ${ticket.updatedAt} LIMIT 1`;
+      AND "version" = ${boardVersion(ticket)} LIMIT 1`;
     if (active) throw unavailable();
     const [created] = await db.$queryRawUnsafe<Pick<Pending, 'requestId' | 'remainingMs' | 'mode'>[]>(
       `INSERT INTO "KanbanPendingAction" ("requestId", "ticketId", "actorId", "action", "version", "executeAt")
@@ -73,7 +73,7 @@ export async function processPendingKanbanActions() {
   const due = await prisma.$queryRaw<Pick<Pending, 'ticketId' | 'actorId' | 'requestId'>[]>`
     SELECT "requestId", "ticketId", "actorId" FROM "KanbanPendingAction"
     WHERE "outcome" IS NULL AND ("executeAt" <= clock_timestamp() OR NOT EXISTS (
-      SELECT 1 FROM "FeedbackTicket" t WHERE t.id = "ticketId" AND t."updatedAt" = "version"
+      SELECT 1 FROM "FeedbackTicket" t WHERE t.id = "ticketId" AND GREATEST(t."updatedAt", t."kanbanUpdatedAt") = "version"
     )) ORDER BY "executeAt" LIMIT 25`;
   for (const item of due) await settleKanbanAction(item);
 }
@@ -95,7 +95,7 @@ async function settleKanbanAction(item: Pick<Pending, 'ticketId' | 'actorId' | '
       FROM "KanbanPendingAction" WHERE "requestId" = ${item.requestId}::uuid FOR UPDATE`;
     if (!row || row.outcome) return { outcome: row?.outcome };
     const ticket = await db.feedbackTicket.findUnique({ where: { id: item.ticketId } });
-    const current = ticket && !ticket.kanbanTrashedAt && ticket.updatedAt.getTime() === row.version.getTime();
+    const current = ticket && !ticket.kanbanTrashedAt && boardVersion(ticket).getTime() === row.version.getTime();
     if (current && !row.due && !explicit) return;
     const access = current && await resolveServiceAccessForUser(item.actorId, 'kanban');
     const actor = access && access.visible && access.enabled ? await feedbackActor(item.actorId).catch(error => {

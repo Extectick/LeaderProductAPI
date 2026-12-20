@@ -392,6 +392,7 @@ async function run() {
   const untrash = await replay(trashed.historyId, 'undo', trashed.updatedAt);
   assert.equal(untrash.trashed, false);
   assert.equal(untrash.status, 'CLOSED');
+  assert.equal(untrash.beforeId, null);
   assert.equal((await feedbackDetail(author, first.ticketId)).messages[0].text, data.text);
   const reopen = await replay(completed.historyId, 'undo', untrash.updatedAt);
   assert.equal(reopen.status, 'IN_PROGRESS');
@@ -410,6 +411,77 @@ async function run() {
   const peerMove = await api(taskPath, specialist, 'PATCH', { status: 'IN_PROGRESS', updatedAt: restored.updatedAt });
   const returnToClosed = await api(taskPath, specialist, 'PATCH', { status: 'CLOSED', updatedAt: peerMove.updatedAt });
   await replay(restored.historyId, 'undo', returnToClosed.updatedAt, owner, 409);
+  const boardFor = async account => (await api('/board', account)).tickets;
+  const card = async (account, id) => (await boardFor(account)).find(ticket => ticket.id === id);
+  const patch = (account, id, fields, code = 200) => api('/tickets/' + id, account, 'PATCH', fields, code);
+  const comment = (account, value, updatedAt, code = 200) =>
+    api(taskPath + '/comment', account, 'PATCH', { comment: value, updatedAt }, code);
+
+  // A Kanban admin can edit a card assigned to a different employee.
+  const authored = await feedbackDetail(author, first.ticketId);
+  const peerCard = await card(other, first.ticketId);
+  await prisma.user.update({ where: { id: other.id }, data: { roleId: adminRole.id } });
+  const note = 'Закрытый комментарий';
+  const edited = await comment(other, '  ' + note + '  ', peerCard.updatedAt);
+  assert.equal(edited.adminComment, note);
+  assert.equal(edited.historyId, undefined);
+  const adminView = await card(owner, first.ticketId);
+  assert.equal(adminView.adminComment, note);
+  assert.equal(adminView.canEditComment, true);
+  assert.equal(adminView.chatUpdatedAt, authored.ticket.updatedAt.toISOString());
+  assert.ok(Object.hasOwn(adminView, 'ownerAvatarUrl'));
+  assert.ok(Object.hasOwn(adminView, 'assigneeAvatarUrl'));
+  assert.equal((await feedbackDetail(author, first.ticketId)).ticket.updatedAt.getTime(), authored.ticket.updatedAt.getTime());
+  assert.ok(!JSON.stringify(await feedbackDetail(author, first.ticketId)).includes(note));
+  assert.ok(!JSON.stringify(await listFeedbackTickets(author, { scope: 'queue', limit: 30 })).includes(note));
+  await comment(other, 'stale', peerCard.updatedAt, 409);
+  await prisma.user.update({ where: { id: other.id }, data: { roleId: (await prisma.role.findUnique({ where: { name: 'developer' } })).id } });
+  const nonAdminView = await card(other, first.ticketId);
+  assert.equal(nonAdminView.canEditComment, false);
+  assert.equal(Object.hasOwn(nonAdminView, 'adminComment'), false);
+  await comment(other, null, edited.updatedAt, 403);
+  await comment(unavailable, null, edited.updatedAt, 403);
+  assert.equal((await comment(owner, ' ', edited.updatedAt)).adminComment, null);
+
+  const ids = [];
+  for (const subject of ['Первая', 'Вторая', 'Третья']) {
+    ids.push((await api('/tickets', owner, 'POST', { subject, text: subject, requestId: randomUUID() })).ticketId);
+  }
+  const [a, b, c] = ids;
+  const order = async (status, account = owner) =>
+    (await boardFor(account)).filter(ticket => ids.includes(ticket.id) && ticket.status === status).map(ticket => ticket.id);
+  assert.deepEqual(await order('OPEN'), [c, b, a]);
+  const version = (await card(owner, a)).updatedAt;
+  const placed = await patch(owner, a, { status: 'OPEN', updatedAt: version, beforeId: b });
+  assert.ok(placed.historyId);
+  assert.equal(placed.beforeId, b);
+  assert.deepEqual(await order('OPEN', specialist), [c, a, b]);
+  assert.equal((await feedbackDetail(author, a)).ticket.updatedAt.toISOString(), version);
+  assert.equal((await card(owner, a)).chatUpdatedAt, version);
+  await patch(owner, a, { status: 'OPEN', updatedAt: placed.updatedAt, beforeId: a }, 409);
+  await patch(owner, a, { status: 'OPEN', updatedAt: placed.updatedAt, beforeId: first.ticketId }, 409);
+  await patch(owner, a, { status: 'CLOSED', updatedAt: version, beforeId: null }, 409);
+  const moved = await patch(owner, a, { status: 'CLOSED', updatedAt: placed.updatedAt, beforeId: first.ticketId });
+  await replay(placed.historyId, 'undo', moved.updatedAt, owner, 409);
+  assert.equal((await boardFor(owner)).filter(ticket => ticket.status === 'CLOSED').at(-2).id, a);
+  const undoMoved = await replay(moved.historyId, 'undo', moved.updatedAt);
+  assert.equal(undoMoved.beforeId, b);
+  assert.deepEqual(await order('OPEN'), [c, a, b]);
+  const undoPlaced = await replay(placed.historyId, 'undo', undoMoved.updatedAt);
+  assert.deepEqual(await order('OPEN'), [c, b, a]);
+  const redoPlaced = await replay(placed.historyId, 'redo', undoPlaced.updatedAt);
+  assert.deepEqual(await order('OPEN'), [c, a, b]);
+  await replay(moved.historyId, 'redo', redoPlaced.updatedAt);
+  assert.deepEqual(await order('OPEN'), [c, b]);
+  const cVersion = (await card(owner, c)).updatedAt;
+  const bVersion = (await card(owner, b)).updatedAt;
+  const [movedB, movedC] = await Promise.all([
+    patch(owner, b, { status: 'CLOSED', updatedAt: bVersion, beforeId: null }),
+    patch(owner, c, { status: 'CLOSED', updatedAt: cVersion, beforeId: a }),
+  ]);
+  assert.equal(movedB.beforeId, null);
+  assert.equal(movedC.beforeId, a);
+  assert.deepEqual(await order('CLOSED', specialist), [c, a, b]);
   console.log('Feedback board integration passed');
 }
 

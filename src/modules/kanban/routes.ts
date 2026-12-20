@@ -7,10 +7,13 @@ import { checkUserStatus } from '../../middleware/checkUserStatus';
 import { authorizeServiceAccess } from '../../middleware/serviceAccess';
 import { createKanbanChat, feedbackActor, FeedbackError, listFeedbackBoard, transaction } from '../feedback/feedback.service';
 
-import { assignKanbanCard, cardMutationDto, listKanbanAssignees, moveKanbanCard, renameKanbanCard, replayKanbanHistory, trashKanbanCard } from './workspace';
+import { assignKanbanCard, cardMutationDto, editKanbanComment, listKanbanAssignees, moveKanbanCard, renameKanbanCard, replayKanbanHistory, trashKanbanCard } from './workspace';
 
 const ticketId = z.coerce.number().int().positive().max(2_147_483_647);
-const move = z.object({ status: z.nativeEnum(FeedbackStatus), updatedAt: z.iso.datetime() }).strict();
+const beforeCard = z.number().int().positive().max(2_147_483_647);
+const move = z.strictObject({
+  status: z.nativeEnum(FeedbackStatus), updatedAt: z.iso.datetime(), beforeId: beforeCard.nullable().optional(),
+});
 
 export const kanbanRouter = Router();
 
@@ -58,9 +61,9 @@ kanbanRouter.post('/pending/:requestId/commit', async (req, res) => {
 
 kanbanRouter.patch('/tickets/:id', async (req, res) => {
   const id = ticketId.parse(req.params.id);
-  const { status, updatedAt } = move.parse(req.body);
+  const { status, updatedAt, beforeId } = move.parse(req.body);
   const actor = await boardActor(req);
-  const change = await transaction(181936, id, db => moveKanbanCard(db, actor, id, status, new Date(updatedAt)));
+  const change = await transaction(181936, id, db => moveKanbanCard(db, actor, id, status, new Date(updatedAt), beforeId));
   res.json({ ok: true, ...await cardMutationDto(change) });
 });
 
@@ -85,6 +88,15 @@ kanbanRouter.patch('/tickets/:id/assignee', async (req, res) => {
     assigneeId: z.number().int().positive().max(2_147_483_647).nullable(), updatedAt: z.iso.datetime(),
   }).parse(req.body);
   const change = await assignKanbanCard(actor, ticketId.parse(req.params.id), assigneeId, new Date(updatedAt));
+  res.json({ ok: true, ...await cardMutationDto(change) });
+});
+
+kanbanRouter.patch('/tickets/:id/comment', async (req, res) => {
+  const actor = await boardActor(req);
+  const { comment, updatedAt } = z.strictObject({
+    comment: z.string().trim().max(20000).nullable(), updatedAt: z.iso.datetime(),
+  }).parse(req.body);
+  const change = await editKanbanComment(actor, ticketId.parse(req.params.id), comment || null, new Date(updatedAt));
   res.json({ ok: true, ...await cardMutationDto(change) });
 });
 
